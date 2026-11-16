@@ -3,6 +3,7 @@
 No Nautilus order is submitted and its OHLC matching is disabled. This is a
 research event adapter, not a Bitget live execution adapter.
 """
+
 from __future__ import annotations
 
 from collections.abc import Iterable
@@ -66,18 +67,24 @@ def replay(candles: Iterable[Candle], runtime: Any) -> int:
             raise ValueError("quote volume 必须为非负有限值或 None")
         quote_volumes[key] = candle.quote_volume
         open_times[key] = candle.open_time_ms
-        bars.append(Bar(
-            bar_type=bar_types[candle.symbol],
-            open=Price.from_str(format(candle.open, "f")),
-            high=Price.from_str(format(candle.high, "f")),
-            low=Price.from_str(format(candle.low, "f")),
-            close=Price.from_str(format(candle.close, "f")),
-            volume=Quantity.from_int(0), ts_event=timestamp, ts_init=timestamp,
-        ))
+        bars.append(
+            Bar(
+                bar_type=bar_types[candle.symbol],
+                open=Price.from_str(format(candle.open, "f")),
+                high=Price.from_str(format(candle.high, "f")),
+                low=Price.from_str(format(candle.low, "f")),
+                close=Price.from_str(format(candle.close, "f")),
+                volume=Quantity.from_int(0),
+                ts_event=timestamp,
+                ts_init=timestamp,
+            )
+        )
 
     class RuntimeBarStrategy(Strategy):
         def __init__(self):
-            super().__init__(StrategyConfig(strategy_id="BITGET-BRIDGE", log_events=False, log_commands=False))
+            super().__init__(
+                StrategyConfig(strategy_id="BITGET-BRIDGE", log_events=False, log_commands=False)
+            )
             self.delivered = 0
             self.failure: Exception | None = None
             self.pending: list[Candle] = []
@@ -107,8 +114,15 @@ def replay(candles: Iterable[Candle], runtime: Any) -> int:
                 return
             symbol = bar.bar_type.instrument_id.symbol.value
             key = (symbol, bar.ts_event)
-            candle = Candle(symbol, open_times[key], bar.open.as_decimal(), bar.high.as_decimal(),
-                            bar.low.as_decimal(), bar.close.as_decimal(), quote_volumes[key])
+            candle = Candle(
+                symbol,
+                open_times[key],
+                bar.open.as_decimal(),
+                bar.high.as_decimal(),
+                bar.low.as_decimal(),
+                bar.close.as_decimal(),
+                quote_volumes[key],
+            )
             if self.pending and self.pending[0].close_time_ms != candle.close_time_ms:
                 self.flush()
             if self.failure is None:
@@ -117,30 +131,49 @@ def replay(candles: Iterable[Candle], runtime: Any) -> int:
         def on_stop(self):
             self.flush()
 
-    engine = BacktestEngine(config=BacktestEngineConfig(
-        logging=LoggingConfig(bypass_logging=True), run_analysis=False,
-    ))
+    engine = BacktestEngine(
+        config=BacktestEngineConfig(
+            logging=LoggingConfig(bypass_logging=True),
+            run_analysis=False,
+        )
+    )
     bridge = RuntimeBarStrategy()
     try:
         usdt = Currency.from_str("USDT")
         engine.add_venue(
-            venue=Venue("BITGET"), oms_type=OmsType.NETTING, account_type=AccountType.MARGIN,
-            starting_balances=[Money(0, usdt)], base_currency=usdt,
-            default_leverage=Decimal(1), bar_execution=False, trade_execution=False, frozen_account=True,
+            venue=Venue("BITGET"),
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.MARGIN,
+            starting_balances=[Money(0, usdt)],
+            base_currency=usdt,
+            default_leverage=Decimal(1),
+            bar_execution=False,
+            trade_execution=False,
+            frozen_account=True,
         )
         for symbol in symbols:
             meta = runtime.instruments[symbol]
             price_precision = max(0, -meta.price_step.normalize().as_tuple().exponent)
             size_precision = max(0, -meta.quantity_step.normalize().as_tuple().exponent)
-            engine.add_instrument(CryptoPerpetual(
-                instrument_id=InstrumentId.from_str(f"{symbol}.BITGET"), raw_symbol=Symbol(symbol),
-                base_currency=Currency.from_str(meta.base), quote_currency=usdt, settlement_currency=usdt,
-                is_inverse=False, price_precision=price_precision, size_precision=size_precision,
-                price_increment=Price(meta.price_step, price_precision),
-                size_increment=Quantity(meta.quantity_step, size_precision),
-                min_quantity=Quantity(meta.min_quantity, size_precision), min_notional=Money(meta.min_notional, usdt),
-                ts_event=0, ts_init=0, info={"synthetic": True, "source": "runtime.instruments"},
-            ))
+            engine.add_instrument(
+                CryptoPerpetual(
+                    instrument_id=InstrumentId.from_str(f"{symbol}.BITGET"),
+                    raw_symbol=Symbol(symbol),
+                    base_currency=Currency.from_str(meta.base),
+                    quote_currency=usdt,
+                    settlement_currency=usdt,
+                    is_inverse=False,
+                    price_precision=price_precision,
+                    size_precision=size_precision,
+                    price_increment=Price(meta.price_step, price_precision),
+                    size_increment=Quantity(meta.quantity_step, size_precision),
+                    min_quantity=Quantity(meta.min_quantity, size_precision),
+                    min_notional=Money(meta.min_notional, usdt),
+                    ts_event=0,
+                    ts_init=0,
+                    info={"synthetic": True, "source": "runtime.instruments"},
+                )
+            )
         engine.add_strategy(bridge)
         engine.add_data(bars, sort=True)
         engine.run()

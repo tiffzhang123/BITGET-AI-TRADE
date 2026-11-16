@@ -142,6 +142,25 @@ def test_foreign_host_is_rejected(client):
     assert client.get("/api/status", headers={"Host": "evil.example"}).status_code == 400
 
 
+def test_costs_preserve_accounting_provenance_without_fabricating_zero(client, runtime):
+    original = runtime.snapshot
+    costs = {
+        "fees": "12.34",
+        "funding": "-2.50",
+        "slippage": None,
+        "source": "Bitget真实成交/账户账单",
+        "known": False,
+    }
+    runtime.snapshot = lambda: {**original(), "costs": costs}
+    assert client.get("/api/status").json()["costs"] == costs
+    html = client.get("/").text
+    assert "已产生手续费" in html and "资金费" in html and "滑点" in html
+    assert "待对账" in html
+    offline = TestClient(create_app(), base_url="http://127.0.0.1").get("/api/status").json()["costs"]
+    assert offline["known"] is False
+    assert offline["fees"] is offline["funding"] is offline["slippage"] is None
+
+
 def test_sse_contains_sanitized_live_status(client, monkeypatch):
     checks = iter([False, True])
 

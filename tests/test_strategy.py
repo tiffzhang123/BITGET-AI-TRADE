@@ -12,8 +12,8 @@ from bitget_ai_trade.strategy import (
 )
 
 
-def bar(t, o="100", h="100.1", l="99.9", c="100", symbol="SOLUSDT", volume="2000000"):
-    return Candle(symbol, t, D(o), D(h), D(l), D(c), D(volume) if volume is not None else None)
+def bar(t, o="100", h="100.1", low="99.9", c="100", symbol="SOLUSDT", volume="2000000"):
+    return Candle(symbol, t, D(o), D(h), D(low), D(c), D(volume) if volume is not None else None)
 
 
 def position(symbol="SOLUSDT", side=1, fill=0, cap="0"):
@@ -70,7 +70,7 @@ def test_btc_eth_confirm_only_at_completed_hour(warmed):
 
 def test_short_breakout_and_btc_named_alt_are_not_major(warmed):
     state = deepcopy(warmed)
-    signal = state.update(bar(2327 * HOUR, h="100.1", l="97.9", c="98"))
+    signal = state.update(bar(2327 * HOUR, h="100.1", low="97.9", c="98"))
     assert signal.side == -1
     state = deepcopy(warmed)
     state.symbol = "BTCUSDC"
@@ -82,7 +82,7 @@ def test_signal_has_no_future_dependency(warmed):
     state = deepcopy(warmed)
     emitted = state.update(bar(2327 * HOUR, h="102.1", c="102"))
     frozen = (emitted.price, emitted.signal_time_ms, emitted.mean_quote_volume, emitted.parkinson_rank)
-    state.update(bar(2327 * HOUR + FIVE_MINUTES, o="102", h="200", l="50", c="100", volume="999999999"))
+    state.update(bar(2327 * HOUR + FIVE_MINUTES, o="102", h="200", low="50", c="100", volume="999999999"))
     assert (emitted.price, emitted.signal_time_ms, emitted.mean_quote_volume, emitted.parkinson_rank) == frozen
 
 
@@ -110,12 +110,12 @@ def test_gap_resets_all_hourly_and_daily_seeds(warmed):
 def test_daily_atr_uses_complete_utc_days_first_day_seed_and_wilder():
     state = IndicatorState("SOLUSDT")
     for t in range(0, DAY - FIVE_MINUTES, FIVE_MINUTES):
-        state.update(bar(t, h="101", l="99"))
+        state.update(bar(t, h="101", low="99"))
     assert state.daily_atr is None
-    state.update(bar(DAY - FIVE_MINUTES, h="101", l="99"))
+    state.update(bar(DAY - FIVE_MINUTES, h="101", low="99"))
     assert state.daily_atr == 2
     # New partial UTC day does not affect completed-day ATR.
-    state.update(bar(DAY, h="150", l="50"))
+    state.update(bar(DAY, h="150", low="50"))
     assert state.daily_atr == 2
     for t in range(DAY + FIVE_MINUTES, 2 * DAY, FIVE_MINUTES):
         state.update(bar(t))
@@ -125,11 +125,11 @@ def test_daily_atr_uses_complete_utc_days_first_day_seed_and_wilder():
 def test_hour_atr_fourteen_completed_tr_mean_then_wilder():
     state = IndicatorState("SOLUSDT")
     for t in range(0, 14 * HOUR - FIVE_MINUTES, FIVE_MINUTES):
-        state.update(bar(t, h="101", l="99"))
+        state.update(bar(t, h="101", low="99"))
     assert state.hour_atr is None
-    state.update(bar(14 * HOUR - FIVE_MINUTES, h="101", l="99"))
+    state.update(bar(14 * HOUR - FIVE_MINUTES, h="101", low="99"))
     assert state.hour_atr == 2
-    state.update(bar(14 * HOUR, h="110", l="90"))
+    state.update(bar(14 * HOUR, h="110", low="90"))
     assert state.hour_atr == 2
     for index in range(1, 12):
         state.update(bar(14 * HOUR + index * FIVE_MINUTES))
@@ -225,11 +225,11 @@ def test_slippage_document_example():
 
 def test_hard_stop_and_open_gap_price_preserve_reason():
     p = position()
-    result = evaluate_bar(p, bar(0, h="100", l="95", c="98"), add_allowed=lambda *_: False)
+    result = evaluate_bar(p, bar(0, h="100", low="95", c="98"), add_allowed=lambda *_: False)
     assert result.exit.price == D("96.7")
     assert result.exit.reason == "hard_stop"
     assert p.stop == D("-0.033") and p.best == 0  # Caller state unchanged.
-    result = evaluate_bar(p, bar(HOUR, o="95", h="99", l="94", c="98"), gap=True)
+    result = evaluate_bar(p, bar(HOUR, o="95", h="99", low="94", c="98"), gap=True)
     assert result.exit.price == 95 and result.exit.reason == "hard_stop"
     result = evaluate_bar(p, bar(HOUR), gap=True)
     assert result.exit.price == 100 and result.exit.reason == "data_gap"
@@ -237,11 +237,11 @@ def test_hard_stop_and_open_gap_price_preserve_reason():
 
 def test_rebound_minus_three_then_rebound_tightens_stop():
     p = position()
-    p = evaluate_bar(p, bar(0, o="97", h="97", l="97", c="97"), add_allowed=lambda *_: False).position
+    p = evaluate_bar(p, bar(0, o="97", h="97", low="97", c="97"), add_allowed=lambda *_: False).position
     assert p.rebound_active
-    p = evaluate_bar(p, bar(FIVE_MINUTES, o="98.8", h="98.8", l="98.8", c="98.8"), add_allowed=lambda *_: False).position
+    p = evaluate_bar(p, bar(FIVE_MINUTES, o="98.8", h="98.8", low="98.8", c="98.8"), add_allowed=lambda *_: False).position
     assert p.stop == D("-0.015")
-    result = evaluate_bar(p, bar(2 * FIVE_MINUTES, o="98.8", h="98.8", l="98", c="98.2"), add_allowed=lambda *_: False)
+    result = evaluate_bar(p, bar(2 * FIVE_MINUTES, o="98.8", h="98.8", low="98", c="98.2"), add_allowed=lambda *_: False)
     assert result.exit.reason == "rebound_stop"
     assert result.exit.price == D("98.5")
 
@@ -249,14 +249,14 @@ def test_rebound_minus_three_then_rebound_tightens_stop():
 @pytest.mark.parametrize(("high", "stop"), [("103", "0.021"), ("108", "0.064"), ("112", "0.0996"), ("116", "0.1392"), ("122", "0.198")])
 def test_alt_trailing_thresholds_exact(high, stop):
     p = position()
-    result = evaluate_bar(p, bar(0, o=high, h=high, l=high, c=high), add_allowed=lambda *_: False)
+    result = evaluate_bar(p, bar(0, o=high, h=high, low=high, c=high), add_allowed=lambda *_: False)
     assert result.exit is None
     assert result.position.stop == D(stop)
 
 
 def test_first_add_preserves_tightened_stop_price_and_original_margin():
     p = position()
-    result = evaluate_bar(p, bar(0, o="105", h="105", l="105", c="105"))
+    result = evaluate_bar(p, bar(0, o="105", h="105", low="105", c="105"))
     assert result.exit is None
     assert len(result.additions) == 1
     assert result.position.layers[1].price == 105
@@ -269,7 +269,7 @@ def test_first_add_preserves_tightened_stop_price_and_original_margin():
 
 
 def test_optional_exchange_quantity_step_rounds_down_before_average_and_costs():
-    result = evaluate_bar(position(), bar(0, o="105", h="105", l="105", c="105"),
+    result = evaluate_bar(position(), bar(0, o="105", h="105", low="105", c="105"),
                           quantity_quantizer=lambda quantity: quantity.quantize(D("0.01"), rounding="ROUND_DOWN"))
     layer = result.position.layers[1]
     assert layer.quantity == D("9.52")
@@ -280,12 +280,12 @@ def test_optional_exchange_quantity_step_rounds_down_before_average_and_costs():
 
 def test_four_layers_exact_and_single_shared_exit():
     p = position()
-    result = evaluate_bar(p, bar(0, o="114", h="114", l="114", c="114"))
+    result = evaluate_bar(p, bar(0, o="114", h="114", low="114", c="114"))
     assert result.exit is None
     assert [layer.price for layer in result.position.layers] == [D(100), D(105), D("109.2"), D("113.568")]
     assert len(result.additions) == 3
     assert result.position.next_add_price is None
-    next_bar = bar(FIVE_MINUTES, o="114", h="114", l="100", c="101")
+    next_bar = bar(FIVE_MINUTES, o="114", h="114", low="100", c="101")
     exited = evaluate_bar(result.position, next_bar)
     assert exited.exit.quantity == result.position.quantity
     assert exited.exit.price == result.position.stop_price
@@ -293,17 +293,17 @@ def test_four_layers_exact_and_single_shared_exit():
 
 def test_rejected_add_is_not_retried_and_does_not_flatten():
     p = position()
-    result = evaluate_bar(p, bar(0, o="105", h="105", l="105", c="105"), add_allowed=lambda *_: False)
+    result = evaluate_bar(p, bar(0, o="105", h="105", low="105", c="105"), add_allowed=lambda *_: False)
     assert len(result.position.layers) == 1
     assert result.position.add_attempted
     assert result.exit is None
-    later = evaluate_bar(result.position, bar(FIVE_MINUTES, o="105", h="106", l="105", c="106"))
+    later = evaluate_bar(result.position, bar(FIVE_MINUTES, o="105", h="106", low="105", c="106"))
     assert len(later.position.layers) == 1
 
 
 def test_short_adds_use_95_then_96_percent():
     p = position(side=-1)
-    result = evaluate_bar(p, bar(0, o="87", h="87", l="87", c="87"))
+    result = evaluate_bar(p, bar(0, o="87", h="87", low="87", c="87"))
     assert result.exit is None
     assert [layer.price for layer in result.position.layers] == [D(100), D(95), D("91.2"), D("87.552")]
 
@@ -320,39 +320,39 @@ def test_expiry_anchors_actual_fill_close_and_excludes_majors():
 
 def test_major_long_no_alt_trailing_or_add_and_breakeven_only_on_hour_close():
     p = position("BTCUSDT")
-    result = evaluate_bar(p, bar(0, h="105", l="100", c="104", symbol="BTCUSDT"))
+    result = evaluate_bar(p, bar(0, h="105", low="100", c="104", symbol="BTCUSDT"))
     assert result.position.stop == D("-0.04")
     assert len(result.position.layers) == 1
-    result = evaluate_bar(result.position, bar(HOUR - FIVE_MINUTES, o="104", h="105", l="104", c="104", symbol="BTCUSDT"))
+    result = evaluate_bar(result.position, bar(HOUR - FIVE_MINUTES, o="104", h="105", low="104", c="104", symbol="BTCUSDT"))
     assert result.position.stop == 0 and result.exit is None
-    result = evaluate_bar(result.position, bar(HOUR, o="104", h="104", l="99", c="101", symbol="BTCUSDT"))
+    result = evaluate_bar(result.position, bar(HOUR, o="104", h="104", low="99", c="101", symbol="BTCUSDT"))
     assert result.exit.price == 100 and result.exit.reason == "hourly_breakeven"
 
 
 def test_chandelier_long_only_strict_close_condition():
     p = position("BTCUSDT")
-    equality = evaluate_bar(p, bar(0, h="110", l="100", c="106", symbol="BTCUSDT"), daily_atr=D(1))
+    equality = evaluate_bar(p, bar(0, h="110", low="100", c="106", symbol="BTCUSDT"), daily_atr=D(1))
     assert equality.exit is None
-    below = evaluate_bar(p, bar(0, h="110", l="100", c="105.9", symbol="BTCUSDT"), daily_atr=D(1))
+    below = evaluate_bar(p, bar(0, h="110", low="100", c="105.9", symbol="BTCUSDT"), daily_atr=D(1))
     assert below.exit.reason == "chandelier" and below.exit.price == D("105.9")
     short = position("BTCUSDT", side=-1)
-    result = evaluate_bar(short, bar(0, h="101", l="95", c="100", symbol="BTCUSDT"), daily_atr=D("0.001"))
+    result = evaluate_bar(short, bar(0, h="101", low="95", c="100", symbol="BTCUSDT"), daily_atr=D("0.001"))
     assert result.exit is None and result.position.stop == D("-0.04")
 
 
 def test_major_short_only_trails_at_eight_percent():
     p = position("ETHUSDT", side=-1)
-    result = evaluate_bar(p, bar(0, h="100", l="92", c="92", symbol="ETHUSDT"))
+    result = evaluate_bar(p, bar(0, h="100", low="92", c="92", symbol="ETHUSDT"))
     assert result.position.stop == D("0.056")
     assert len(result.position.layers) == 1
-    result = evaluate_bar(result.position, bar(FIVE_MINUTES, o="92", h="96", l="92", c="95", symbol="ETHUSDT"))
+    result = evaluate_bar(result.position, bar(FIVE_MINUTES, o="92", h="96", low="92", c="95", symbol="ETHUSDT"))
     assert result.exit.price == D("94.4")
 
 
 def test_dual_path_chooses_one_exit_and_never_leaks_other_branch_adds():
     p = position()
     # A stops at 96.7 before seeing the high; B adds at 105 then exits higher.
-    result = evaluate_bar(p, bar(0, h="106", l="96", c="101"))
+    result = evaluate_bar(p, bar(0, h="106", low="96", c="101"))
     assert result.path == "A"
     assert result.exit.price == D("96.7")
     assert result.additions == []
@@ -372,14 +372,14 @@ def test_fill_bar_excludes_prices_visited_before_limit_touch():
     p = position()
     # Opening > limit: B visits 105 before entry; entry occurs on descent.
     # A enters at 100 then visits 105 and adds; B's early 105 cannot add.
-    result = evaluate_bar(p, bar(0, o="102", h="105", l="99", c="104"), entry_pending=True)
+    result = evaluate_bar(p, bar(0, o="102", h="105", low="99", c="104"), entry_pending=True)
     assert result.path == "A"
     assert result.exit is None
     assert len(result.additions) == 1
     # No branch may add at the 105 visited before it entered: B has no layers.
     # An early historical low below a later SELL limit must also be ignored.
     short = position(side=-1)
-    result = evaluate_bar(short, bar(0, o="98", h="101", l="95", c="96"), entry_pending=True)
+    result = evaluate_bar(short, bar(0, o="98", h="101", low="95", c="96"), entry_pending=True)
     assert len(result.position.layers) <= 2
 
 

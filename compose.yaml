@@ -1,0 +1,16 @@
+services:
+  trader:
+    image: bitget-ai-trade:local
+    build: .
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - ./data:/app/data
+    user: "${LOCAL_UID:-1000}:${LOCAL_GID:-1000}"
+    environment:
+      - BITGET_DASHBOARD_TOKEN
+      - BITGET_API_KEY
+      - BITGET_API_SECRET
+      - BITGET_API_PASSPHRASE
+    init: true
+    stop_grace_period: 30s

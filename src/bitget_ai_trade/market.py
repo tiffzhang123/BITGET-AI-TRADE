@@ -14,8 +14,7 @@ from .store import SQLiteStore
 BAR_MS = 300_000
 HOUR_MS = 3_600_000
 DAY_MS = 86_400_000
-# Explicit reviewed native-crypto base asset list, never inferred from a symbol name.
-NATIVE_BASES = frozenset("BTC ETH SOL XRP DOGE ADA AVAX LINK DOT LTC BCH TRX TON NEAR UNI ATOM FIL APT ARB OP SUI INJ SEI TIA RUNE AAVE CRV ENA WIF PEPE SHIB".split())
+# Exchange isRwa=NO and permanent exclusions determine all-market eligibility.
 EXCLUDED = frozenset("AAPL AMGN AMZN COIN EWJ EWY EWZS HOOD HYUNDAI INTC MELI MSFT NVDA OXY PAXG PFE PLTR QQQ SAMSUNG SKHYNIX SMR SPY TSLA TSM USDBRL XAG XAUT XAU".split())
 
 
@@ -135,8 +134,8 @@ class CandleCache:
             volume = Decimal(str(r[6]))
             if not all(x.is_finite() and x > 0 for x in values) or not volume.is_finite() or volume < 0:
                 raise MarketError("K线OHLC/quote volume不合法")
-            o, h, l, c = values
-            if h < max(o, c, l) or l > min(o, c, h):
+            opened, high, low, closed = values
+            if high < max(opened, closed, low) or low > min(opened, closed, high):
                 raise MarketError("K线OHLC范围无效")
             valid.append((symbol, t, *map(str, values), str(volume)))
         with self.store.transaction():
@@ -167,9 +166,10 @@ class BootstrapResult:
 class Bootstrapper:
     """100 days, cached page-by-page; no fake bars or third-party backfills."""
     def __init__(self, public: BitgetPublic, cache: CandleCache,
-                 progress: Callable[[dict], None] | None = None):
+                 progress: Callable[[dict], None] | None = None, *, cancelled: Callable[[], bool] | None = None):
         self.public, self.cache = public, cache
         self.progress = progress or (lambda _: None)
+        self.cancelled = cancelled or (lambda: False)
 
     def run(self, symbol: str, server_ms: int | None = None, days: int = 100) -> BootstrapResult:
         now = self.public.server_time() if server_ms is None else server_ms
@@ -182,6 +182,8 @@ class Bootstrapper:
         fetched = 0
         index = len(missing) - 1
         while index >= 0:
+            if self.cancelled():
+                return BootstrapResult(symbol, False, [], 0, "用户停止，已缓存的页面保留供续传")
             right = missing[index] + BAR_MS
             left = max(start, right - 200 * BAR_MS)
             self.progress({"symbol": symbol, "stage": "download", "downloaded": len(present), "total": total,

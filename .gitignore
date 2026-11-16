@@ -12,3 +12,5 @@ __pycache__/
 data/
 logs/
 *.egg-info/
+
+work/

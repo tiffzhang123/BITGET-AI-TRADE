@@ -6,20 +6,33 @@ live readiness; public/private reads and deterministic paper fills are usable.
 from __future__ import annotations
 
 import base64
-from dataclasses import asdict, dataclass, field, replace
-from decimal import Decimal
 import hashlib
 import hmac
 import json
 import time
-from typing import Any, Callable, Protocol
+from collections.abc import Callable
+from dataclasses import dataclass, field, replace
+from decimal import Decimal
+from typing import Any, Protocol
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
-from .execution import (ExecutionBlocked, Fill, OrderIntent, OrderSnapshot, RateLimited,
-                        StopConfirmation, Store, UnknownOutcome, VenueRejected,
-                        LiveReadiness, assert_live_ready, decimal, record)
+from .execution import (
+    ExecutionBlocked,
+    Fill,
+    LiveReadiness,
+    OrderIntent,
+    OrderSnapshot,
+    RateLimited,
+    StopConfirmation,
+    Store,
+    UnknownOutcome,
+    VenueRejected,
+    assert_live_ready,
+    decimal,
+    record,
+)
 
 
 @dataclass(frozen=True)
@@ -148,7 +161,7 @@ class BitgetRestExchange:
         return self._request("GET", "/api/v2/mix/account/account", {"symbol": symbol, "productType": "USDT-FUTURES", "marginCoin": "USDT"})
 
     def set_leverage(self, symbol: str, leverage: int, marginCoin: str = "USDT") -> dict:
-        if not isinstance(leverage, int) or isinstance(leverage, bool) or not 1 <= leverage <= 125 or marginCoin != "USDT":
+        if not isinstance(leverage, int) or isinstance(leverage, bool) or leverage < 1 or marginCoin != "USDT":
             raise ValueError("invalid USDT futures leverage")
         self._request("POST", "/api/v2/mix/account/set-leverage", {"symbol": symbol, "productType": "USDT-FUTURES", "marginCoin": marginCoin, "leverage": str(leverage)})
         account = self.account(symbol)
@@ -170,7 +183,7 @@ class BitgetRestExchange:
         return self._request("GET", "/api/v2/mix/position/all-position", {"productType": "USDT-FUTURES", "marginCoin": "USDT"})
 
     def position_quantity(self, symbol: str, entry_side: str) -> Decimal:
-        total = Decimal("0")
+        total = Decimal(0)
         for row in self.positions():
             if row.get("symbol", "").upper() != symbol:
                 continue
@@ -207,7 +220,7 @@ class BitgetRestExchange:
         order_id = str(data["orderId"])
         fills = self.order_fills(client_oid, order_id, symbol)
         cumulative = decimal(data["baseVolume"])
-        if sum((f.quantity for f in fills), Decimal("0")) != cumulative:
+        if sum((f.quantity for f in fills), Decimal(0)) != cumulative:
             raise UnknownOutcome("REST fills do not yet match cumulative quantity")
         return OrderSnapshot(client_oid, order_id, states.get(data.get("state"), "UNKNOWN"), cumulative, fills)
 
@@ -221,9 +234,21 @@ class BitgetRestExchange:
             for row in rows:
                 if str(row["orderId"]) != order_id or row["symbol"].upper() != symbol:
                     raise UnknownOutcome("fill order identity mismatch")
-                fee = sum((decimal(x["totalFee"]) for x in row.get("feeDetail", []) if x.get("feeCoin") == "USDT"), Decimal("0"))
+                details = row.get("feeDetail")
+                fee, fee_known = Decimal(0), isinstance(details, list) and bool(details)
+                for detail in details or []:
+                    if not isinstance(detail, dict) or detail.get("feeCoin") != "USDT" or detail.get("totalFee") is None:
+                        fee_known = False
+                        continue
+                    try:
+                        fee += decimal(detail["totalFee"])
+                    except (ValueError, ArithmeticError):
+                        fee_known = False
                 trade_id = str(row["tradeId"])
-                found[trade_id] = Fill(trade_id, client_oid, order_id, symbol, row["side"].lower(), decimal(row["baseVolume"]), decimal(row["price"]), fee, "BITGET", self.account_id)
+                fill = Fill(trade_id, client_oid, order_id, symbol, row["side"].lower(), decimal(row["baseVolume"]), decimal(row["price"]), fee, "BITGET", self.account_id, fee_known, tuple(details or []), int(row.get("cTime") or 0))
+                if trade_id in found and found[trade_id] != fill:
+                    raise UnknownOutcome("fill identity conflicts across REST pages")
+                found[trade_id] = fill
             if len(rows) < 100:
                 return tuple(found.values())
             cursor = str(data.get("endId", ""))
@@ -276,17 +301,18 @@ class BitgetRestExchange:
                 continue
             # One-way stop `side` is its closing action; prefer explicit holdSide.
             hold_side = row.get("holdSide", "")
+            hold_side = {"long": "buy", "short": "sell"}.get(hold_side, hold_side)
             if not hold_side and row.get("posMode") == "one_way_mode" and row.get("side") in ("buy", "sell"):
                 hold_side = "buy" if row["side"] == "sell" else "sell"
             return StopConfirmation(stop_id, row.get("symbol", "").upper(), hold_side,
                                     decimal(row.get("size", "0")), decimal(row.get("triggerPrice", "0")),
-                                    row.get("planType") == "loss_plan" and row.get("planStatus") == "live" and row.get("triggerType") == "mark_price" and decimal(row.get("executePrice") or "0") == 0)
+                                    row.get("planType") == "loss_plan" and row.get("planStatus") in {"live", "not_trigger"} and row.get("triggerType") == "mark_price" and decimal(row.get("executePrice") or "0") == 0)
         return None
 
     def amend_stop(self, stop_id: str, symbol: str, trigger_price: Decimal, quantity: Decimal) -> StopConfirmation:
         trigger_price, quantity = decimal(trigger_price), decimal(quantity)
         previous = self.query_stop(stop_id, symbol)
-        if not previous or not previous.active or previous.quantity > quantity or (previous.side == "buy" and trigger_price < previous.trigger_price) or (previous.side == "sell" and trigger_price > previous.trigger_price):
+        if not previous or not previous.active or not previous.native or previous.symbol != symbol or previous.quantity > quantity or (previous.side == "buy" and trigger_price < previous.trigger_price) or (previous.side == "sell" and trigger_price > previous.trigger_price):
             raise ExecutionBlocked("stop amendment cannot weaken protection")
         self._request("POST", "/api/v2/mix/order/modify-tpsl-order", {"marginCoin": "USDT", "productType": "USDT-FUTURES", "symbol": symbol, "orderId": stop_id, "triggerPrice": str(trigger_price), "triggerType": "mark_price", "executePrice": "0", "size": str(quantity)})
         confirmation = self.query_stop(stop_id, symbol)
@@ -307,7 +333,7 @@ class PaperExchange:
     is_paper = True
 
     def __init__(self, store: Store | None = None, *, fee_rate: Decimal = Decimal("0.0006"),
-                 slippage_bps: Decimal = Decimal("2"), fill_fraction: Decimal = Decimal("1"),
+                 slippage_bps: Decimal = Decimal(2), fill_fraction: Decimal = Decimal(1),
                  clock_ms: Callable[[], int] | None = None):
         self.store = store
         self.clock_ms = clock_ms or (lambda: time.time_ns() // 1_000_000)
@@ -320,8 +346,8 @@ class PaperExchange:
         self.orders: dict[str, OrderSnapshot] = {}
         self.stops: dict[str, StopConfirmation] = {}
         self.entry_intents: dict[str, OrderIntent] = {}
-        self.realized_pnl = Decimal("0")
-        self.fees = Decimal("0")
+        self.realized_pnl = Decimal(0)
+        self.fees = Decimal(0)
         raw = store.get_state("paper_venue") if store else None
         if raw:
             for name in ("prices", "positions", "averages"):
@@ -350,27 +376,27 @@ class PaperExchange:
             return self.orders[client_oid]
         if symbol not in self.prices:
             raise VenueRejected("paper venue needs a market price")
-        current = self.positions.get(symbol, Decimal("0"))
-        direction = Decimal("1") if side == "buy" else Decimal("-1")
+        current = self.positions.get(symbol, Decimal(0))
+        direction = Decimal(1) if side == "buy" else Decimal(-1)
         if reduce_only:
             if current * direction >= 0:
-                quantity = Decimal("0")
+                quantity = Decimal(0)
             quantity = min(quantity, abs(current))
         elif current and current * direction < 0:
             raise VenueRejected("paper entry cannot reverse a position")
-        price = self.prices[symbol] * (1 + direction * self.slippage_bps / Decimal("10000"))
+        price = self.prices[symbol] * (1 + direction * self.slippage_bps / Decimal(10000))
         if limit_price is not None:
             price = min(price, limit_price) if side == "buy" else max(price, limit_price)
         fee = price * quantity * self.fee_rate
         fills: tuple[Fill, ...] = ()
         if quantity > 0:
             ordinal = len(previous.fills) + 1 if previous else 1
-            fills = (Fill("paper-fill-" + client_oid + "-" + str(ordinal), client_oid, "paper-" + client_oid, symbol, side, quantity, price, -fee, "PAPER", "paper"),)
+            fills = (Fill("paper-fill-" + client_oid + "-" + str(ordinal), client_oid, "paper-" + client_oid, symbol, side, quantity, price, -fee, "PAPER", "paper", ts_ms=self.clock_ms()),)
             self.fees += fee
             if reduce_only:
                 self.realized_pnl += quantity * (price - self.averages[symbol]) * (1 if current > 0 else -1)
             else:
-                self.averages[symbol] = (abs(current) * self.averages.get(symbol, Decimal("0")) + quantity * price) / (abs(current) + quantity)
+                self.averages[symbol] = (abs(current) * self.averages.get(symbol, Decimal(0)) + quantity * price) / (abs(current) + quantity)
             self.positions[symbol] = current + direction * quantity
         snapshot = OrderSnapshot(client_oid, "paper-" + client_oid, "FILLED", quantity + (previous.filled_quantity if previous else 0), (previous.fills if previous else ()) + fills)
         self.orders[client_oid] = snapshot
@@ -388,7 +414,7 @@ class PaperExchange:
             raise VenueRejected("paper venue needs a market price")
         previous = self.orders.get(intent.client_oid)
         if intent.deadline_ms is not None and self.clock_ms() >= intent.deadline_ms:
-            result = replace(previous, status="CANCELED") if previous else OrderSnapshot(intent.client_oid, "paper-" + intent.client_oid, "CANCELED", Decimal("0"))
+            result = replace(previous, status="CANCELED") if previous else OrderSnapshot(intent.client_oid, "paper-" + intent.client_oid, "CANCELED", Decimal(0))
             self.orders[intent.client_oid] = result
             self._persist()
             return result
@@ -397,7 +423,7 @@ class PaperExchange:
         if not touched:
             if previous:
                 return previous
-            result = OrderSnapshot(intent.client_oid, "paper-" + intent.client_oid, "NEW", Decimal("0"))
+            result = OrderSnapshot(intent.client_oid, "paper-" + intent.client_oid, "NEW", Decimal(0))
             self.orders[intent.client_oid] = result
             self._persist()
             return result
@@ -418,8 +444,8 @@ class PaperExchange:
         return result
 
     def position_quantity(self, symbol: str, entry_side: str) -> Decimal:
-        quantity = self.positions.get(symbol, Decimal("0"))
-        return abs(quantity) if quantity * (1 if entry_side == "buy" else -1) > 0 else Decimal("0")
+        quantity = self.positions.get(symbol, Decimal(0))
+        return abs(quantity) if quantity * (1 if entry_side == "buy" else -1) > 0 else Decimal(0)
 
     def cancel_order(self, client_oid: str, symbol: str) -> None:
         result = self.query_order(client_oid, symbol)
@@ -429,7 +455,12 @@ class PaperExchange:
 
     def protect_position(self, intent: OrderIntent, quantity: Decimal) -> str:
         stop_id = "paper-stop-" + intent.client_oid
-        self.stops[stop_id] = StopConfirmation(stop_id, intent.symbol, intent.side, quantity, intent.stop_price, True)
+        previous = self.stops.get(stop_id)
+        trigger = intent.stop_price
+        if previous and previous.active:
+            trigger = max(trigger, previous.trigger_price) if intent.side == "buy" else min(trigger, previous.trigger_price)
+            quantity = max(quantity, previous.quantity)
+        self.stops[stop_id] = StopConfirmation(stop_id, intent.symbol, intent.side, quantity, trigger, True)
         self._persist()
         return stop_id
 
@@ -440,6 +471,16 @@ class PaperExchange:
         if stop_id in self.stops:
             self.stops[stop_id] = replace(self.stops[stop_id], active=False)
             self._persist()
+
+    def amend_stop(self, stop_id: str, symbol: str, trigger_price: Decimal, quantity: Decimal) -> StopConfirmation:
+        previous = self.stops.get(stop_id)
+        trigger_price, quantity = decimal(trigger_price), decimal(quantity)
+        if not previous or not previous.active or previous.symbol != symbol or quantity < previous.quantity or (previous.side == "buy" and trigger_price < previous.trigger_price) or (previous.side == "sell" and trigger_price > previous.trigger_price):
+            raise ExecutionBlocked("paper stop amendment cannot weaken protection")
+        confirmation = replace(previous, trigger_price=trigger_price, quantity=quantity)
+        self.stops[stop_id] = confirmation
+        self._persist()
+        return confirmation
 
     def place_reduce_only_exit(self, client_oid: str, symbol: str, side: str, quantity: Decimal) -> OrderSnapshot:
         return self._fill(client_oid, symbol, side, quantity, reduce_only=True)

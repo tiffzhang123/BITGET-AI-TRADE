@@ -1,11 +1,12 @@
 """Conservative single-writer execution state machine; paper is the only enabled runtime."""
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
-from decimal import Decimal
-from typing import Any, Callable, Protocol
 import re
 import time
+from collections.abc import Callable
+from dataclasses import asdict, dataclass
+from decimal import Decimal
+from typing import Any, Protocol
 
 
 class ExecutionBlocked(RuntimeError):
@@ -26,7 +27,7 @@ class RateLimited(UnknownOutcome):
 
 def decimal(value: Any) -> Decimal:
     if isinstance(value, float):
-        raise ValueError("binary floats are not allowed in execution")
+        raise ValueError("binary floats are not allowed in execution")  # noqa: TRY004
     result = Decimal(value)
     if not result.is_finite():
         raise ValueError("non-finite execution value")
@@ -80,9 +81,12 @@ class Fill:
     side: str
     quantity: Decimal
     price: Decimal
-    fee: Decimal = Decimal("0")
+    fee: Decimal = Decimal(0)
     venue: str = "BITGET"
     account: str = "default"
+    fee_known: bool = True
+    fee_details: tuple[dict, ...] = ()
+    ts_ms: int = 0  # 0 means the venue did not provide an execution timestamp.
 
     def __post_init__(self) -> None:
         for name in ("quantity", "price", "fee"):
@@ -112,6 +116,10 @@ class StopConfirmation:
     trigger_price: Decimal
     active: bool
     native: bool = True
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "quantity", decimal(self.quantity))
+        object.__setattr__(self, "trigger_price", decimal(self.trigger_price))
 
 
 @dataclass(frozen=True)
@@ -150,6 +158,7 @@ class Exchange(Protocol):
     def query_stop(self, stop_id: str, symbol: str) -> StopConfirmation | None: ...
     def place_reduce_only_exit(self, client_oid: str, symbol: str, side: str, quantity: Decimal) -> OrderSnapshot: ...
     def position_quantity(self, symbol: str, entry_side: str) -> Decimal: ...
+    def amend_stop(self, stop_id: str, symbol: str, trigger_price: Decimal, quantity: Decimal) -> StopConfirmation: ...
 
 
 @dataclass(frozen=True)
@@ -207,6 +216,8 @@ class ExecutionCoordinator:
             self.exchange.validate_readiness()
         if self.store.get_state("execution_halt"):
             raise ExecutionBlocked(str(self.store.get_state("execution_halt")))
+        if intent.deadline_ms is not None and intent.deadline_ms <= self.clock_ms():
+            raise ExecutionBlocked("entry validity window has expired")
         if self.store.get_intent(intent.client_oid):
             # An existing ID is reconciled, never resent, even after a restart.
             return self.reconcile(intent.client_oid)
@@ -219,7 +230,7 @@ class ExecutionCoordinator:
         except VenueRejected as exc:
             self.store.update_intent(intent.client_oid, "REJECTED", reason=str(exc))
             return None
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - any post-send adapter error has an unknown venue outcome
             self.store.update_intent(intent.client_oid, "UNKNOWN", reason=type(exc).__name__)
             self.halt("entry outcome UNKNOWN; query clientOid before any new exposure")
             return self.reconcile(intent.client_oid)
@@ -233,11 +244,15 @@ class ExecutionCoordinator:
 
     def _ingest(self, snapshot: OrderSnapshot) -> None:
         for fill in snapshot.fills:
-            if fill.client_oid != snapshot.client_oid or fill.quantity <= 0 or fill.price <= 0:
+            if fill.client_oid != snapshot.client_oid or fill.order_id != snapshot.order_id or fill.quantity <= 0 or fill.price <= 0:
                 self.halt("invalid fill identity or quantity")
                 raise ExecutionBlocked("invalid fill")
-            if self.store.add_fill(record(fill)):
-                self.store.event("fill", record(fill))
+            try:
+                if self.store.add_fill(record(fill)):
+                    self.store.event("fill", record(fill))
+            except ValueError:
+                self.halt("persistent fill identity conflicts with an earlier execution")
+                raise ExecutionBlocked("conflicting fill identity") from None
 
     def ingest_exit(self, snapshot: OrderSnapshot) -> None:
         """Persist paper stop exits / reconciled reduce-only fills exactly once."""
@@ -248,6 +263,14 @@ class ExecutionCoordinator:
         if snapshot.client_oid != intent.client_oid or not 0 <= snapshot.filled_quantity <= intent.quantity:
             self.halt("REST order identity or cumulative quantity mismatch")
             raise ExecutionBlocked("invalid order snapshot")
+        previous = self.store.get_intent(intent.client_oid) or {}
+        if snapshot.filled_quantity < decimal(previous.get("filled_quantity", "0")):
+            self.halt("REST cumulative fill regressed; fresh reconciliation required")
+            raise UnknownOutcome("cumulative fill regressed")
+        for fill in snapshot.fills:
+            if fill.symbol != intent.symbol or fill.side != intent.side:
+                self.halt("entry fill symbol/side mismatch")
+                raise ExecutionBlocked("entry fill mismatch")
         self._ingest(snapshot)
         self.store.update_intent(intent.client_oid, snapshot.status, order_id=snapshot.order_id, filled_quantity=str(snapshot.filled_quantity))
         if snapshot.status == "UNKNOWN":
@@ -256,7 +279,7 @@ class ExecutionCoordinator:
         exposure = self.exchange.position_quantity(intent.symbol, intent.side)
         if snapshot.filled_quantity > 0 and exposure > 0:
             # Protect the known fill immediately, before cancelling a still-live remainder.
-            self._protect(intent, snapshot.filled_quantity)
+            self._protect(intent, min(snapshot.filled_quantity, exposure))
         elif snapshot.filled_quantity > 0 and snapshot.status in ("FILLED", "CANCELED"):
             self.store.update_intent(intent.client_oid, snapshot.status, position_status="CLOSED", protected_quantity="0")
         raw = self.store.get_intent(intent.client_oid) or {}
@@ -294,9 +317,16 @@ class ExecutionCoordinator:
     def _protect(self, intent: OrderIntent, quantity: Decimal) -> None:
         prior = self.store.get_intent(intent.client_oid) or {}
         stop_id = prior.get("stop_id")
+        required_trigger = decimal(prior.get("managed_stop_price", intent.stop_price))
         try:
             confirmation = self.exchange.query_stop(stop_id, intent.symbol) if stop_id else None
-            if confirmation is None or confirmation.quantity < quantity:
+            if stop_id and confirmation is None:
+                raise UnknownOutcome("previous native stop missing; do not blindly replace")
+            if confirmation is not None and confirmation.active and confirmation.quantity < quantity:
+                # Increase coverage on the acknowledged stop, preserving any
+                # tighter trigger, instead of reusing its creation clientOid.
+                confirmation = self.exchange.amend_stop(stop_id, intent.symbol, confirmation.trigger_price, quantity)
+            elif confirmation is None:
                 # Only a known previous outcome permits a new stop request.
                 if prior.get("stop_pending"):
                     raise UnknownOutcome("previous stop request remains unresolved")
@@ -304,10 +334,11 @@ class ExecutionCoordinator:
                 stop_id = self.exchange.protect_position(intent, quantity)
                 self._protection_state(intent.client_oid, protection_status="PROTECTING", stop_id=stop_id, stop_pending=False)
                 confirmation = self.exchange.query_stop(stop_id, intent.symbol)
-            if not confirmation or not confirmation.native or not confirmation.active or confirmation.symbol != intent.symbol or confirmation.side != intent.side or confirmation.quantity < quantity or confirmation.trigger_price != intent.stop_price:
+            protective_price = confirmation is not None and (confirmation.trigger_price >= required_trigger if intent.side == "buy" else confirmation.trigger_price <= required_trigger)
+            if not confirmation or not confirmation.native or not confirmation.active or confirmation.symbol != intent.symbol or confirmation.side != intent.side or confirmation.quantity < quantity or not protective_price:
                 raise UnknownOutcome("native stop read-back did not confirm full coverage")
             self._protection_state(intent.client_oid, protection_status="PROTECTED", stop_id=stop_id, protected_quantity=str(quantity), position_status="OPEN")
-        except (UnknownOutcome, VenueRejected, TimeoutError, ConnectionError, OSError):
+        except (ExecutionBlocked, UnknownOutcome, VenueRejected, TimeoutError, ConnectionError, OSError):
             self.halt("native stop unconfirmed; reduce-only emergency exit required")
             # Cancel first so the remainder cannot refill after an emergency exit.
             try:
@@ -348,28 +379,40 @@ class ExecutionCoordinator:
         if quantity <= 0 or entry_side not in ("buy", "sell"):
             raise ValueError("invalid reduce-only exit")
         key = "exit:" + client_oid
-        if self.store.get_state(key):
+        prior = self.store.get_state(key)
+        if prior:
+            if prior.get("symbol", symbol) != symbol or prior.get("entry_side", entry_side) != entry_side or decimal(prior.get("quantity", quantity)) != quantity:
+                raise ExecutionBlocked("exit clientOid reused for a different request")
             try:
                 result = self.exchange.query_order(client_oid, symbol)
                 if result is None:
                     raise UnknownOutcome("exit not found")
-                self._ingest(result)
-                self.store.set_state(key, {"status": result.status, "order_id": result.order_id, "filled_quantity": str(result.filled_quantity)})
+                self._record_exit(key, client_oid, symbol, entry_side, quantity, result)
                 if result.status != "FILLED":
                     self.halt("reconciled reduce-only exit incomplete")
                 return result
             except (UnknownOutcome, VenueRejected, TimeoutError, ConnectionError, OSError):
                 self.halt("existing reduce-only exit remains unresolved")
                 return None
-        self.store.set_state(key, {"status": "PENDING_SEND", "quantity": str(quantity), "symbol": symbol})
+        self.store.set_state(key, {"status": "PENDING_SEND", "quantity": str(quantity), "symbol": symbol, "entry_side": entry_side})
         try:
             result = self.exchange.place_reduce_only_exit(client_oid, symbol, "sell" if entry_side == "buy" else "buy", quantity)
-            self._ingest(result)
-            self.store.set_state(key, {"status": result.status, "order_id": result.order_id, "filled_quantity": str(result.filled_quantity)})
+            self._record_exit(key, client_oid, symbol, entry_side, quantity, result)
             if result.status != "FILLED":
                 self.halt("reduce-only exit incomplete; REST reconciliation required")
             return result
         except (UnknownOutcome, VenueRejected, TimeoutError, ConnectionError, OSError) as exc:
-            self.store.set_state(key, {"status": "UNKNOWN"})
+            self.store.set_state(key, {**self.store.get_state(key, {}), "status": "UNKNOWN"})
             self.halt("reduce-only exit unresolved: " + type(exc).__name__)
             return None
+
+    def _record_exit(self, key: str, client_oid: str, symbol: str, entry_side: str, quantity: Decimal, result: OrderSnapshot) -> None:
+        prior = self.store.get_state(key, {})
+        if result.client_oid != client_oid or not decimal(prior.get("filled_quantity", "0")) <= result.filled_quantity <= quantity:
+            self.halt("reduce-only exit identity/quantity mismatch")
+            raise UnknownOutcome("invalid exit snapshot")
+        if any(f.symbol != symbol or f.side == entry_side for f in result.fills):
+            self.halt("reduce-only exit fill mismatch")
+            raise UnknownOutcome("invalid exit fill")
+        self._ingest(result)
+        self.store.set_state(key, {**prior, "status": result.status, "order_id": result.order_id, "filled_quantity": str(result.filled_quantity)})

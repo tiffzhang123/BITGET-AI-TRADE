@@ -10,7 +10,6 @@ from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 from dataclasses import asdict, replace
 from itertools import groupby
 from decimal import Decimal
-from typing import Any
 
 from .market import (BAR_MS, BitgetPublic, Bootstrapper, CandleCache, Instrument,
                      MarketError, approved_instrument)
@@ -48,6 +47,10 @@ class Runtime:
         self.store = store
         self.public = public or BitgetPublic()
         self.cache = CandleCache(store)
+        store.conn.execute("""CREATE TABLE IF NOT EXISTS paper_layers(trade_id TEXT NOT NULL,symbol TEXT NOT NULL,
+            layer_no INTEGER NOT NULL,side INTEGER NOT NULL,quantity TEXT NOT NULL,opened_at_ms INTEGER NOT NULL,
+            closed_at_ms INTEGER,PRIMARY KEY(trade_id,layer_no))""")
+        store.conn.execute("CREATE INDEX IF NOT EXISTS ix_paper_exposure ON paper_layers(symbol,opened_at_ms,closed_at_ms)")
         self.clock_ms = clock_ms or (lambda: int(time.time() * 1000))
         self.replay = replay
         self.fixed_margin = fixed_margin
@@ -74,6 +77,8 @@ class Runtime:
         self.monitoring_count = 0
         self.ready_symbols: set[str] = set()
         self.funding_rates: dict[str, list[dict]] = {}
+        self.costs = {"fees": D(0), "funding": D(0), "slippage": D(0)}
+        self.funding_known: set[str] = set()
         self.last_funding_refresh = 0
         self._recovery_bars: list[Candle] = []
         self._restore()
@@ -94,6 +99,7 @@ class Runtime:
         self.marks = {s: D(v) for s, v in state.get("marks", {}).items()}
         self.equity_curve = state.get("equity_curve", [])
         self.last_bar_ms = state.get("last_bar_ms")
+        self.costs = {k: D(v) for k,v in state.get("costs", {"fees":"0","funding":"0","slippage":"0"}).items()}
         self.store.event("PAPER_RECOVERED", {"positions": len(self.positions), "pending": len(self.pending)})
 
     def _state(self) -> dict:
@@ -101,7 +107,7 @@ class Runtime:
           "halted": self.halted, "positions": {s: p.dump_state() for s, p in self.positions.items()},
           "position_strategies": self.position_strategies, "pending": self.pending,
           "cooldown": self.cooldown, "marks": self.marks, "equity_curve": self.equity_curve[-1000:],
-          "last_bar_ms": self.last_bar_ms})
+          "last_bar_ms": self.last_bar_ms, "costs": self.costs})
 
     def _save(self, kind: str = "CHECKPOINT", payload: dict | None = None) -> None:
         self.store.checkpoint(self._state(), kind, payload)
@@ -153,6 +159,10 @@ class Runtime:
               "feed": {"status": self.feed_status, "last_bar_ms": self.last_bar_ms,
                 "lag_ms": self.clock_ms() - self.last_bar_ms if self.last_bar_ms else None,
                 "clock_offset_ms": self.clock_offset_ms}, "equity_curve": self.equity_curve[-1000:],
+              "costs": {"fees": str(self.costs["fees"]), "slippage": str(self.costs["slippage"]),
+                "funding": str(self.costs["funding"]) if self.funding_known.issuperset(self.positions) else None,
+                "known": self.funding_known.issuperset(self.positions),
+                "source": "paper：手续费每边4bp与现金滑点模型；资金费取Bitget官方历史，非真实账户费用"},
               "bootstrap": list(self.bootstrap.values()), "monitoring_count": self.monitoring_count,
               "ready_symbols": len(self.ready_symbols),
               "maturity": {"adapter": "自研经典v2 REST原语；实盘私有流/原生保护验收未完成，live阻断",
@@ -214,6 +224,43 @@ class Runtime:
                       for t in self.tiers.get(branch.symbol, []))
         return tier_ok and self.used_margin(branch) + margin + nominal * FEE_RATE <= self.equity(branch, price) - costs
 
+    def _register_layers(self, p: Position, closed_at_ms: int | None = None) -> None:
+        identity = f"{p.symbol}:{p.fill_time_ms}"
+        for index, layer in enumerate(p.layers):
+            self.store.conn.execute("""INSERT INTO paper_layers VALUES(?,?,?,?,?,?,?)
+              ON CONFLICT(trade_id,layer_no) DO UPDATE SET closed_at_ms=COALESCE(excluded.closed_at_ms,paper_layers.closed_at_ms)""",
+              (identity, p.symbol, index, p.side, str(layer.quantity), layer.opened_at_ms, closed_at_ms))
+
+    def _catchup_funding(self, symbol: str) -> None:
+        """Funding rates can publish after the price bar; settle persisted exposure later."""
+        with self._lock, self.store.transaction():
+            for row in self.funding_rates.get(symbol, []):
+                ts = int(row["fundingTime"])
+                layers = self.store.conn.execute("""SELECT trade_id,side,quantity FROM paper_layers
+                    WHERE symbol=? AND opened_at_ms<? AND (closed_at_ms IS NULL OR ?<closed_at_ms)""",
+                    (symbol,ts,ts)).fetchall()
+                if not layers:
+                    continue
+                mark_rows = self.cache.rows(symbol, ts//BAR_MS*BAR_MS, ts//BAR_MS*BAR_MS+BAR_MS)
+                if not mark_rows:
+                    self.funding_known.discard(symbol)
+                    continue
+                mark = D(mark_rows[0][4])
+                books = {}
+                for layer in layers:
+                    trade, side, quantity = layer
+                    books[trade] = (int(side), books.get(trade,(0,D(0)))[1]+D(quantity))
+                for trade,(side,quantity) in books.items():
+                    fill_time = int(trade.rsplit(":",1)[1])
+                    identity = f"paper:{symbol}:{ts}:{fill_time}"
+                    cash = -side*D(row["fundingRate"])*quantity*mark
+                    if self.store.add_funding(identity,{"ts_ms":ts,"symbol":symbol,"cash":cash,
+                        "rate":row["fundingRate"],"quantity":quantity,"source":"Bitget official funding history"}):
+                        self.wallet += cash
+                        self.costs["funding"] += cash
+                        self.store.event("LATE_FUNDING_RECONCILED", {"symbol":symbol,"ts_ms":ts,"cash":cash})
+            self._save("FUNDING_RECONCILED", {"symbol":symbol})
+
     def _funding(self, p: Position, candle: Candle, exit_time: int | None) -> None:
         for row in self.funding_rates.get(p.symbol, []):
             ts = int(row["fundingTime"])
@@ -227,6 +274,7 @@ class Runtime:
             if self.store.add_funding(identity, {"ts_ms": ts, "symbol": p.symbol, "cash": cash,
                         "rate": row["fundingRate"], "quantity": quantity, "source": "Bitget official funding history"}):
                 self.wallet += cash
+                self.costs["funding"] += cash
 
     def on_candle(self, candle: Candle, *, scan: bool = True) -> Signal | None:
         with self._lock:
@@ -236,6 +284,9 @@ class Runtime:
             gap = state.last_open_ms is not None and candle.open_time_ms - state.last_open_ms != BAR_MS
             self.marks[candle.symbol] = candle.close
             with self.store.transaction():
+                if candle.quote_volume is not None and candle.quote_volume.is_finite():
+                    self.cache.put(candle.symbol, [[candle.open_time_ms,str(candle.open),str(candle.high),
+                        str(candle.low),str(candle.close),"0",str(candle.quote_volume)]], candle.close_time_ms)
                 newly_filled = False
                 pending = self.pending.get(candle.symbol)
                 if pending and candle.open_time_ms >= pending["signal"]["signal_time_ms"]:
@@ -249,6 +300,7 @@ class Runtime:
                         self.positions[candle.symbol] = Position.open(signal, sizing, candle.close_time_ms)
                         self.position_strategies[candle.symbol] = pending["strategy"]
                         self.wallet -= sizing.fee
+                        self.costs["fees"] += sizing.fee
                         self.cooldown[f"{candle.symbol}:{signal.side}"] = candle.close_time_ms + COOLDOWN
                         self.store.event("PAPER_ENTRY_FILL", {**pending, "fill_time_ms": candle.close_time_ms,
                             "wait_bars": (candle.close_time_ms-signal.signal_time_ms)//BAR_MS, "fee": sizing.fee, "slippage": "0"})
@@ -259,6 +311,7 @@ class Runtime:
                         self.store.event("PAPER_LIMIT_EXPIRED", {"symbol": candle.symbol})
                 p = self.positions.get(candle.symbol)
                 if p is not None:
+                    self._register_layers(p)
                     # Settlement belongs to the bar beginning at its timestamp, before additions.
                     if not gap:
                         self._funding(p, candle, None)
@@ -268,10 +321,15 @@ class Runtime:
                        quantity_quantizer=None if self.replay else self.instruments[candle.symbol].round_quantity)
                     for addition in result.additions:
                         self.wallet -= addition.fee + addition.slippage
+                        self.costs["fees"] += addition.fee
+                        self.costs["slippage"] += addition.slippage
                         self.store.event("PAPER_ADD_FILL", {"symbol": candle.symbol, "strategy": self.position_strategies[candle.symbol],
                                                            **asdict(addition), "path": result.path})
+                    self._register_layers(result.position, result.exit.time_ms if result.exit else None)
                     if result.exit:
                         self.wallet += result.exit.pnl - result.exit.fee - result.exit.slippage
+                        self.costs["fees"] += result.exit.fee
+                        self.costs["slippage"] += result.exit.slippage
                         self.positions.pop(candle.symbol)
                         self.store.event("PAPER_EXIT", {"symbol": candle.symbol, "strategy": self.position_strategies.pop(candle.symbol),
                                                         **asdict(result.exit), "path": result.path})
@@ -300,6 +358,13 @@ class Runtime:
                 batch = list(group)
                 self.marks.update({c.symbol: c.close for c in batch})
                 signals = []
+                # Shared wallet settles every symbol before any symbol can add risk.
+                for candle in batch:
+                    position = self.positions.get(candle.symbol)
+                    state = self.indicators.get(candle.symbol)
+                    is_gap = state is not None and state.last_open_ms is not None and candle.open_time_ms-state.last_open_ms != BAR_MS
+                    if position is not None and not is_gap:
+                        self._funding(position, candle, None)
                 for candle in batch:
                     signal = self.on_candle(candle, scan=False)
                     if signal is not None:
@@ -325,12 +390,14 @@ class Runtime:
             for row in rows:
                 state.update(candle_from_row(symbol, row))  # Ignore all historical signals.
             with self._lock:
-                self.marks[symbol] = D(rows[-1][4]) if rows else D(0)
+                if rows:
+                    self.marks[symbol] = D(rows[-1][4])
+                    self.last_bar_ms = max(self.last_bar_ms or 0, int(rows[-1][0])+BAR_MS)
                 self.store.set_state(f"indicator:{symbol}", state.dump_state())
         self.ready_symbols.add(symbol)
 
     def _bootstrap_symbol(self, symbol: str) -> bool:
-        result = Bootstrapper(self.public, self.cache, self._progress).run(symbol)
+        result = Bootstrapper(self.public, self.cache, self._progress, cancelled=self._stop.is_set).run(symbol)
         if not result.ready:
             self._alert(result.reason, symbol)
             return False
@@ -398,8 +465,11 @@ class Runtime:
                 if symbol in self.positions and (not records or min(int(r["fundingTime"]) for r in records) > earliest):
                     raise MarketError("资金费历史未覆盖持仓开仓时间，费用未知")
                 self.funding_rates[symbol] = records
+                self.funding_known.add(symbol)
+                self._catchup_funding(symbol)
             except (MarketError, KeyError, ValueError) as exc:
                 self.funding_rates[symbol] = []
+                self.funding_known.discard(symbol)
                 self._alert(f"资金费历史不可用：{exc}，禁止把缺失费用报告为0", symbol)
         self.last_funding_refresh = self.clock_ms()
 
@@ -422,6 +492,8 @@ class Runtime:
             requested = sorted(eligible) if not self.requested_symbols or self.requested_symbols == ["all"] else self.requested_symbols
             self.monitoring_count = len(requested)
             for symbol in requested:
+                if self._stop.is_set():
+                    return
                 if symbol not in eligible:
                     self._alert("标的未通过官方分类/交易状态/传统资产排除检查", symbol)
                     continue
@@ -498,6 +570,6 @@ class Runtime:
     def stop(self) -> None:
         self._stop.set()
         if self.thread:
-            self.thread.join(timeout=5)
+            self.thread.join(timeout=25)
         with self._lock:
             self._save("STOPPED")

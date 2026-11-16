@@ -29,7 +29,7 @@ def clean(value: Any) -> Any:
 
 
 def encode(value: Any) -> str:
-    return json.dumps(clean(value), ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    return json.dumps(clean(value), ensure_ascii=False, separators=(",", ":"), allow_nan=False, sort_keys=True)
 
 
 class SQLiteStore:
@@ -138,11 +138,12 @@ class SQLiteStore:
         if not fill_id or not oid:
             raise ValueError("stable exchange fill_id and client_oid required")
         scoped_id = ":".join(str(payload.get(k, d)) for k, d in (("venue", "BITGET"), ("account", "default"), ("symbol", ""))) + ":" + str(fill_id)
-        with self.transaction():
+        with self._lock:
             prior = self.conn.execute("SELECT payload FROM fills WHERE fill_id=?", (scoped_id,)).fetchone()
             if prior and prior[0] != encode(payload):
                 self.event("FILL_ID_CONFLICT", {"fill_id": scoped_id})
                 raise ValueError("duplicate fill identifier with conflicting payload; reconcile before continuing")
+        with self.transaction():
             cur = self.conn.execute("INSERT OR IGNORE INTO fills VALUES(?,?,?,?)",
               (str(payload.get("venue", "BITGET")) + ":" + str(payload.get("account", "default")) + ":" + str(payload.get("symbol", "")) + ":" + str(fill_id), str(oid), encode(payload), int(payload.get("ts_ms", time.time() * 1000))))
             if cur.rowcount:

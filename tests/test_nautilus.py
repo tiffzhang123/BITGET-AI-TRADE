@@ -1,6 +1,7 @@
 """Execute actual Nautilus engine events; never hit an exchange endpoint."""
-from decimal import Decimal as D
+
 import inspect
+from decimal import Decimal as D
 
 import pytest
 
@@ -14,12 +15,11 @@ def recorder():
     pytest.importorskip("nautilus_trader")
 
     class Recorder:
-        instruments = {
-            symbol: Instrument(symbol, symbol[:-4], D(".1"), D(".001"), D(".001"), D(5), 100)
-            for symbol in ("BTCUSDT", "ETHUSDT")
-        }
-
         def __init__(self):
+            self.instruments = {
+                symbol: Instrument(symbol, symbol[:-4], D(".1"), D(".001"), D(".001"), D(5), 100)
+                for symbol in ("BTCUSDT", "ETHUSDT")
+            }
             self.received = []
             self.callbacks = []
 
@@ -66,8 +66,12 @@ def test_real_engine_dispatches_global_order_and_keeps_quote_turnover(recorder, 
             self.real.dispose()
 
     monkeypatch.setattr(module, "BacktestEngine", ObservedEngine)
-    source = [candle("ETHUSDT", 600_000), candle("BTCUSDT", 600_000, None),
-              candle("ETHUSDT", 300_000, D("42.123456789012345678")), candle()]
+    source = [
+        candle("ETHUSDT", 600_000),
+        candle("BTCUSDT", 600_000, None),
+        candle("ETHUSDT", 300_000, D("42.123456789012345678")),
+        candle(),
+    ]
     assert replay(source, recorder) == 4
     expected = sorted(source, key=lambda item: (item.close_time_ms, item.symbol))
     assert recorder.received == expected
@@ -87,11 +91,16 @@ def test_real_engine_dispatches_global_order_and_keeps_quote_turnover(recorder, 
 def test_simultaneous_symbols_use_one_shared_account_batch(recorder):
     batches = []
     recorder.on_batch = lambda group: batches.append(group)
-    source = [candle("ETHUSDT", 600_000), candle("BTCUSDT", 300_000),
-              candle("ETHUSDT", 300_000), candle("BTCUSDT", 600_000)]
+    source = [
+        candle("ETHUSDT", 600_000),
+        candle("BTCUSDT", 300_000),
+        candle("ETHUSDT", 300_000),
+        candle("BTCUSDT", 600_000),
+    ]
     assert replay(source, recorder) == 4
     assert [[item.symbol for item in group] for group in batches] == [
-        ["BTCUSDT", "ETHUSDT"], ["BTCUSDT", "ETHUSDT"],
+        ["BTCUSDT", "ETHUSDT"],
+        ["BTCUSDT", "ETHUSDT"],
     ]
     assert all(len({item.close_time_ms for item in group}) == 1 for group in batches)
     assert batches[0][0].close_time_ms < batches[1][0].close_time_ms
@@ -106,7 +115,7 @@ def test_duplicate_or_missing_instrument_rejected_before_runtime_mutation(record
     assert recorder.received == []
 
 
-@pytest.mark.parametrize("turnover", [D("-1"), D("NaN"), D("Infinity")])
+@pytest.mark.parametrize("turnover", [D(-1), D("NaN"), D("Infinity")])
 def test_invalid_turnover_does_not_reach_runtime(recorder, turnover):
     with pytest.raises(ValueError, match="quote volume"):
         replay([candle(quote_volume=turnover)], recorder)
@@ -116,6 +125,7 @@ def test_invalid_turnover_does_not_reach_runtime(recorder, turnover):
 def test_runtime_callback_error_is_propagated_after_disposal(recorder):
     def fail(_):
         raise RuntimeError("runtime rejected bar")
+
     recorder.on_candle = fail
     with pytest.raises(RuntimeError, match="runtime rejected bar"):
         replay([candle()], recorder)
@@ -128,11 +138,14 @@ def test_no_events_does_not_change_runtime(recorder):
 
 def test_missing_wheel_has_explicit_install_guidance(recorder, monkeypatch):
     import builtins
+
     original_import = builtins.__import__
+
     def blocked(name, *args, **kwargs):
         if name.startswith("nautilus_trader"):
             raise ImportError("simulated unavailable wheel")
         return original_import(name, *args, **kwargs)
+
     monkeypatch.setattr(builtins, "__import__", blocked)
     with pytest.raises(NautilusUnavailable, match="WSL2"):
         replay([candle()], recorder)

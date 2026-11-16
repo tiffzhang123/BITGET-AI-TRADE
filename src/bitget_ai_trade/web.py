@@ -85,6 +85,7 @@ def create_app(runtime: Any = None) -> FastAPI:
                 "live_ready": False,
                 "halted": False,
                 "account": {"wallet": None, "equity": None, "used_margin": None, "free_margin": None},
+                "costs": {"fees": None, "funding": None, "slippage": None, "source": None, "known": False},
                 "positions": [],
                 "orders": [],
                 "alerts": [],
