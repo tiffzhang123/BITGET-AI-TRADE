@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=75"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bitget-ai-trade"
+version = "0.1.0"
+description = "V004精选 / V005 策略实验与 Bitget 经典 USDT 永续本地交易工作台"
+requires-python = ">=3.12,<3.14"
+dependencies = ["fastapi==0.163.1", "uvicorn==0.54.0", "httpx==0.28.1", "websockets>=15,<16"]
+
+[project.optional-dependencies]
+nautilus = ["nautilus_trader==1.231.0"]
+dev = ["pytest>=8,<10", "ruff>=0.11,<1"]
+
+[project.scripts]
+bitget-trade = "bitget_ai_trade.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+bitget_ai_trade = ["static/*.html"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+
+[tool.ruff]
+line-length = 110
