@@ -54,6 +54,8 @@ def test_run_defaults_preserve_saved_strategy_and_do_not_start_engine(tmp_path, 
     monkeypatch.setattr(cli, "_serve_workbench", lambda app, supervisor, *_: snapshots.append(supervisor.snapshot()))
     assert main(["run", "--db", str(db)]) == 0
     assert snapshots[0]["supervisor"]["phase"] == "idle"
+    assert snapshots[0]["supervisor"]["selected_mode"] == "demo"
+    assert not (tmp_path / "demo.db").exists()
     assert snapshots[0]["supervisor"]["selected_strategy"] == "V004精选"
     assert snapshots[0]["supervisor"]["symbols"] == ["SOLUSDT"]
     assert not (tmp_path / "paper.db").exists()

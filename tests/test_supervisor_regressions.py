@@ -135,6 +135,7 @@ def environment(tmp_path):
     def make():
         return Supervisor(
             store,
+            mode=store.get_state("ui.connection", {}).get("mode", "paper"),
             engine_factory=factory,
             engine_db_dir=tmp_path / "engines",
             clock_ms=lambda: now[0],
@@ -733,3 +734,21 @@ def test_idle_ui_can_close_without_erasing_persisted_draining(environment):
     restored = environment[5]()
     restored.close()
     assert store.get_state("ui.lifecycle")["drain_requested"] is True
+
+
+@pytest.mark.parametrize("legacy_draining", [False, True])
+def test_default_demo_and_legacy_drain_environment(tmp_path, legacy_draining):
+    from bitget_ai_trade.supervisor import Supervisor, ControlError
+    store = SQLiteStore(tmp_path / "ui.db")
+    if legacy_draining:
+        store.set_state("ui.connection", {"mode": "paper"})
+        store.set_state("ui.lifecycle", {"phase": "draining", "drain_requested": True})
+    supervisor = Supervisor(store, auto_monitor=False)
+    try:
+        assert supervisor.mode == ("paper" if legacy_draining else "demo")
+        if not legacy_draining:
+            with pytest.raises(ControlError, match="凭证"):
+                supervisor.start()
+            assert supervisor._engine is None
+    finally:
+        store.close()
