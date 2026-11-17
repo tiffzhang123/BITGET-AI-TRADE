@@ -1,6 +1,6 @@
 # Bitget 经典合约策略工作台（开发中）
 
-在本机运行 V004 精选 / V005 策略，自动补齐约 100 天官方 5 分钟历史，并通过中文页面查看初始化进度、共享账户、持仓、挂单、保护止损和事件。默认启动 **paper 本地模拟**，不需要交易所密钥。
+在本机运行 V004 精选 / V005 策略，自动补齐约 100 天官方 5 分钟历史，并通过中文页面查看初始化进度、共享账户、持仓、挂单、保护止损和事件。**双击 `start.cmd` 打开本机页面，在页面配置 API、模式和策略后点击启动**；不需要先设置环境变量。仅打开工作台不会自动交易。
 
 NautilusTrader 目前用于真实 `BacktestEngine → Strategy.on_bar` 回放与策略研究。demo/live 使用自研 Bitget REST / WebSocket 运行时，**尚未实现 Nautilus TradingNode 的原生 Bitget 执行适配器**；不能把当前 demo/live 路径称为原生 Nautilus 实盘。
 
@@ -14,32 +14,45 @@ NautilusTrader 目前用于真实 `BacktestEngine → Strategy.on_bar` 回放与
 
 首期范围为 **Bitget 经典合约账户 classic v2、USDT 线性永续、单向持仓 one-way、共享全仓 crossed**。不使用 UTA v3，不把 USDC/BUSD 余额无汇兑并入 USDT。程序检查账户模式，不自动修改交易所账户模式。`all` 表示通过官方合约分类和传统金融资产排除检查的全部合格 USDT 永续，并非交易所所有资产。
 
-## Windows：推荐从 paper 开始
+## Windows：双击打开，在页面配置
 
-1. 安装 [Python 3.12 Windows x64](https://www.python.org/downloads/windows/)，包含 `py` 启动器；安装 Git 后取得本仓库，或将 ZIP 解压到普通用户可写目录。
-2. 在项目根目录打开 PowerShell，执行：
+简明步骤也可单独查看[安装启动说明](docs/安装启动.md)。
+
+1. 安装 [Python 3.12 Windows x64](https://www.python.org/downloads/windows/)，包含 `py` 启动器。取得本仓库后解压到普通用户可写目录。
+2. **双击项目根目录的 `start.cmd`**。首次启动会自动创建 `.venv` 并安装依赖；终端会显示进度。安装完成、本机服务就绪后会自动打开浏览器。
+3. 在页面选择 `paper`（本地模拟）、`demo`（交易所模拟）或 `live`。选择 `V004精选` / `V005` 和监控合约。
+4. 选择 demo 时，直接在页面填写专用模拟账户的 **API Key、API Secret、Passphrase**，再点击页面的保存/启动操作。**不需要配置环境变量，也不需要复制终端口令。** paper 不需要交易所密钥。
+5. 点击“启动”后才开始账户校验、官方历史初始化和策略运行。仅打开工作台、填写配置或选择模式，不会自动开始交易。策略选择会保存，下次打开沿用上次选择。
+
+浏览器自动打开时由本机启动程序完成控制鉴权。页面首次可见时，服务已经就绪；若系统未能自动打开默认浏览器，保留窗口并查看提示，不要重复启动多个实例。手动打开地址为 **http://127.0.0.1:8000**。API 凭证在本机页面输入，密码字段不应出现在日志和截图中；不在 README 中填写真实密钥。
+
+首次真正启动引擎后，程序检查合约本地数据，并从 Bitget 官方 `history-candles` 分页补齐约 **100 天**；初始化期间页面显示每个合约的下载进度和阻断原因。策略需要 **2327 个连续已完成小时** 才能发信号。新币上市不足、官方缺口、分类不明会阻断该合约，不补造 K 线、不缩短暖机条件。全市场请求较多，时间取决于网络和官方限流。
+
+### 平时怎么启动、停止
+
+再次使用仍然双击 `start.cmd`。依赖已安装且 `pyproject.toml` 没有变化时，不会每次重新联网安装。工作台默认保持待启动，不自动恢复交易引擎；确认页面中的模式、策略和凭证后再启动。
+
+结束交易时使用页面的**安全停止**。工作台进入 `DRAINING`：禁止新开仓及加仓，撤销入场余单并核实结果，已有仓位继续按策略管理退出；全部仓位归零、没有未知订单或工作单，并完成再次 REST 对账后才停止引擎。Web 页面继续保留。BTC/ETH 仓位可能等待较长时间；这里没有立即强平按钮。
+
+**关闭浏览器不会停止引擎；关闭终端、Ctrl+C 或关机也不等于交易所仓位已经平掉。** 有 demo/live 仓位时应等待安全停止完成，并在交易所核对仓位、挂单与保护单。程序窗口需要在运行期间保持打开。
+
+默认 `data/workbench.db` 只保存工作台设置；各交易环境使用独立引擎数据库 `data/paper.db`、`data/demo.db`、`data/live.db`。不要把工作台设置库当作 paper 引擎库，不要同时启动两个进程写同一数据库或管理同一交易所账户。
+
+### 可选命令行启动
+
+不想双击时，可在项目目录执行：
 
 ```powershell
-py -3.12 --version
-powershell -ExecutionPolicy Bypass -File .\scripts\start.ps1 -Mode paper -Symbols all
-```
-
-`-ExecutionPolicy Bypass` 仅作用于此次 PowerShell 进程，无需修改系统永久执行策略。脚本创建 `.venv`，安装 `.[dev,nautilus]`，然后启动命令行服务。已有 `.venv` 必须是 Python 3.12；如果版本不同，停止项目进程后将它改名，再重新执行。
-
-3. 打开 **http://127.0.0.1:8000**。首次启动会检查每个合约的本地数据，并自动从 Bitget 官方 `history-candles` 分页补齐约 100 天；不必手动另下一份历史。初始化期间页面显示下载进度和阻断原因。全市场需要较多请求，时间取决于市场数量、网络和官方限流。
-4. 策略必须具备 **2327 个连续已完成小时** 才能发信号。新币上市时间不足、官方历史缺口、分类不明等会单独阻断该合约；程序不补造 K 线，也不缩短预热条件。页面没有持仓可能只是尚未满足策略条件。
-5. 保留终端运行。`Ctrl+C` 停止本地服务；相同命令和数据库可恢复缓存及状态。**停止进程不等于交易所仓位已经平掉**，demo/live 必须在交易所核对仓位、挂单和保护单。
-
-后续启动可跳过重复安装；仅扫描两个指定合约也可用于检查网络及界面：
-
-```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\start.ps1 -Mode paper -Symbols all -SkipInstall
-powershell -ExecutionPolicy Bypass -File .\scripts\start.ps1 -Mode paper -Symbols "BTCUSDT,ETHUSDT" -Db data\paper-two.db -Port 8001 -SkipInstall
+powershell -ExecutionPolicy Bypass -File .\scripts\start.ps1 -OpenBrowser
+# 使用其他端口；-Db 指工作台设置库：
+powershell -ExecutionPolicy Bypass -File .\scripts\start.ps1 -OpenBrowser -Port 8001 -Db data\workbench-two.db
+# 明确需要旧式自动启动本地模拟时，才添加 -AutoStart：
+powershell -ExecutionPolicy Bypass -File .\scripts\start.ps1 -Mode paper -Symbols "BTCUSDT,ETHUSDT" -AutoStart -OpenBrowser
 .\.venv\Scripts\python.exe -m bitget_ai_trade.cli check
 .\.venv\Scripts\python.exe -m pytest -q
 ```
 
-不要同时启动两个进程写同一数据库，也不要让同一账户的多份机器人相互管理订单。默认数据库是 `data/paper.db`、`data/demo.db`、`data/live.db`，账户模式之间分别保存状态。
+`-ExecutionPolicy Bypass` 只作用于本次 PowerShell 进程，不修改系统永久策略。`-Mode` / `-Symbols` 只提供初始页面选择；没有 `-AutoStart` 就不自动启动引擎。`-Strategy` 仅在明确要求覆盖保存选择时传入。`-Reinstall` 强制重新安装依赖，`-SkipInstall` 仅适用于已经安装完成的环境。已有 `.venv` 必须为 Python 3.12；版本不匹配时先停止程序，把旧目录改名后重新启动。
 
 ### Nautilus 的 Windows wheel
 
@@ -53,61 +66,43 @@ py -3.12 -c "import sys, platform; print(sys.version); print(platform.machine())
 
 如代理、平台或 native library 仍导致安装失败，保留报错，使用 WSL2 或 Docker；不要把缺少 Nautilus 的运行称为 Nautilus 回测。仅使用基础应用时可手动安装 `pip install -e .`；选择 `--engine nautilus` 必须另装可选依赖。
 
-## 本机控制口令与密钥
+## 页面配置与 Demo 验收
 
-`.env.example` 只是变量清单。**PowerShell 和 Bash 启动脚本不会自动读取 `.env` 文件**；请在启动程序的同一个终端设置变量。不要把真实密钥写入仓库、示例文件、截图或日志。数据库和 `.env` 已被 Git 忽略。
+日常使用直接在页面填写 API 凭证并选择模式，环境变量不是启动条件。`.env.example` 仅供高级命令行/兼容用途参考，PowerShell 与 Bash 脚本不会自动读取 `.env`。不要将真实密钥、数据库、账户响应或验收私密材料提交到仓库。
 
-页面的控制口令应与交易所凭证完全独立。可以在终端生成随机口令并保存在当前会话：
+Demo 必须在 Bitget 模拟交易环境创建**专用 Demo API Key**，再把三个字段填写到页面。程序会自动发送 `paptrading: 1` 并使用对应模拟私有流，不需要手工修改 header。确认账户是经典 USDT 合约、单向持仓、共享全仓；程序不会自动修改交易所账户模式。
 
-```powershell
-$env:BITGET_DASHBOARD_TOKEN = (py -3.12 -c "import secrets; print(secrets.token_urlsafe(32))")
-```
+Demo 会产生交易所模拟仓位，须按[实盘验收](docs/实盘验收.md)核对签名、下单、部分成交、原生保护止损、减仓退出、断线及重启对账。尚未完成真实 Demo 账户验收。没有策略信号时不会为了演示强行下单。
 
-CLI 在未设置此变量时会为本次进程生成并在本机终端打印临时口令。将它输入页面“本机控制口令”框后可切换新信号策略或紧急暂停；口令不会作为交易所凭证。直接使用 Web 工厂且没有配置口令时，控制接口关闭。页面只保留当前会话口令，不存浏览器持久存储。详见[界面操作](docs/界面操作.md)。
+切换策略只影响新扫描开仓，已持仓位继续执行建仓时版本。控制鉴权由本机启动与浏览器打开流程处理；高级调用者仍可显式设置 `BITGET_DASHBOARD_TOKEN`，但普通用户无需生成或抄写口令。详见[界面操作](docs/界面操作.md)。
 
-切换 `V004精选` / `V005` 只影响**新扫描开仓**，已有仓位保留建仓策略。紧急暂停阻止新开仓及加仓，已有仓位继续退出管理；暂停不是一键平仓。不要把本机页面直接公开到互联网。
+## Live：真实验收后才能授权
 
-## Demo：先用专用模拟交易凭证验收
-
-在 Bitget 模拟交易环境创建专用 Demo API Key，配置合约交易所需权限及 IP 限制，不要授予提现权限。先在交易所确认经典 USDT 合约账户是单向、全仓；程序不会替你切换模式。
-
-在新的 PowerShell 会话设置 **Demo** 凭证，再启动：
+选择 live 或在页面填写生产凭证，本身不授予真实资金交易权限。仍需先完成[实盘验收](docs/实盘验收.md)，再通过启动参数明确提供授权与真实证据；不能在页面勾选一个“已验收”来替代证据。本仓库不附带伪造的通过记录。
 
 ```powershell
-$env:BITGET_API_KEY = "在本机填写Demo API Key"
-$env:BITGET_API_SECRET = "在本机填写Demo Secret"
-$env:BITGET_API_PASSPHRASE = "在本机填写Demo API Passphrase"
-powershell -ExecutionPolicy Bypass -File .\scripts\start.ps1 -Mode demo -Symbols "BTCUSDT,ETHUSDT" -Db data\demo.db -SkipInstall
+powershell -ExecutionPolicy Bypass -File .\scripts\start.ps1 -Mode live -EnableLive `
+    -AcceptanceEvidence data\acceptance.json -OpenBrowser
 ```
 
-以上引号内是占位说明，不能照抄为凭证。模式选择会自动使用 demo 请求头和对应私有流；不需要设置 `LIVE` 或手工切换 header。`demo` 仍是真实网络下单，会产生交易所模拟仓位，因此要按[实盘验收](docs/实盘验收.md)逐项核对签名、下单、部分成交、保护止损、减仓退出、断线及重启对账。历史不足或策略未触发时，不会为了演示强行开仓。
+这条命令只打开已获 CLI 授权的工作台；仍须在页面填写生产账户凭证、核对配置并点击启动。等效 CLI 授权是 `run --mode live --enable-live --acceptance-evidence data/acceptance.json`。运行时账户、连接、对账及保护能力检查仍然有效。
 
-## Live：完成验收后显式启用
-
-尚未实际通过 Demo 和生产最小规模验收之前，不要切换到真实资金。本仓库没有随附“已通过”的伪造证据文件。验收记录格式、未满足时的阻断和剩余风险见[实盘验收](docs/实盘验收.md)。
-
-使用独立的生产密钥、本地真实验收记录和独立数据库；脚本不自动设定或修改任何 live 环境变量：
-
-```powershell
-# 先在当前会话用生产账户的真实值设置三个 BITGET_API_* 变量。
-powershell -ExecutionPolicy Bypass -File .\scripts\start.ps1 -Mode live -Symbols "BTCUSDT,ETHUSDT" -Db data\live.db `
-    -EnableLive -AcceptanceEvidence data\acceptance.json -SkipInstall
-```
-
-等效 CLI 参数为 `run --mode live --enable-live --acceptance-evidence data/acceptance.json`。显式开关和本地证据不替代运行时账户/连接/保护能力检查，也不证明账户必然安全。实盘采用真实成交、手续费和资金费；历史固定滑点模型不应再重复扣在真实成交上。杠杆档可行不意味着策略止损一定先于强平，须核对交易所维持保证金和整体账户风险。
+尚未实际通过 Demo 和生产最小规模验收之前，不要使用真实资金。实盘采用真实成交、手续费和资金费；不重复扣历史滑点模型。杠杆档可行不意味着策略止损一定先于强平，需要核对交易所维持保证金和整体账户风险。
 
 ## Linux / WSL2
 
-在有 Python 3.12 和 `venv` 支持的 Linux 或 WSL2 中，在项目根目录执行：
+在有 Python 3.12 和 `venv` 支持的 Linux / WSL2 中，在项目根目录执行：
 
 ```bash
 python3.12 --version
-./scripts/start.sh paper all
-# 已安装后的再次启动：
-BITGET_SKIP_INSTALL=1 ./scripts/start.sh paper BTCUSDT,ETHUSDT --db data/paper-two.db --port 8001
+./scripts/start.sh --open-browser
+# 仅提供初始模式和合约，仍由页面点击启动：
+./scripts/start.sh demo BTCUSDT,ETHUSDT --open-browser
+# 明确自动启动本地模拟：
+BITGET_SKIP_INSTALL=1 ./scripts/start.sh paper BTCUSDT,ETHUSDT --auto-start --open-browser
 ```
 
-Linux 脚本同样创建 `.venv` 并安装 `.[dev,nautilus]`，不执行 `.env` 文件；通过 `export BITGET_API_KEY=...` 等设置当前会话凭证。Demo 对应 `./scripts/start.sh demo BTCUSDT,ETHUSDT`；live 还必须显式追加 `--enable-live --acceptance-evidence data/acceptance.json`。
+脚本首次创建 `.venv` 并安装 `.[dev,nautilus]`，之后按依赖文件变化检查安装。API 仍可在页面填写，无需 `export` 凭证。无图形浏览器的服务器不会凭空出现窗口，应通过本机受保护访问方式使用工作台。live 还必须显式提供 `--enable-live --acceptance-evidence data/acceptance.json`。
 
 锁定 Nautilus wheel 的 Linux 标签为 `manylinux_2_35`（x86_64 / aarch64），宿主 glibc 需要匹配；老发行版可以使用下面基于 Debian bookworm 的容器。不要在 Windows 与 WSL 之间共用同一个 `.venv`，请在各自项目目录分别创建。
 
@@ -127,22 +122,22 @@ Windows PowerShell 可用 `New-Item -ItemType Directory -Force data` 代替 `mkd
 
 Linux 宿主用户不是 UID/GID 1000 时，启动前设置 `export LOCAL_UID=$(id -u) LOCAL_GID=$(id -g)`，让容器以当前用户写挂载目录。Windows Docker Desktop 通常无需此项；若挂载报权限错，检查 Docker Desktop 文件共享和目录权限。
 
-Compose 默认运行 paper。需传入本机已导出的环境变量时，`compose.yaml` 会把列出的变量传进容器；不要把凭证写进镜像或 compose 文件。Docker Compose 本身有自己的 `.env` 插值规则，这与本项目启动脚本不会加载 `.env` 是两件事。
+Compose 打开本机工作台后，在浏览器中选择模式并填写 API。容器无法替宿主自动弹出浏览器，需手动访问已发布的本机地址。高级兼容场景可传入终端已导出的变量；不要把凭证写进镜像或 compose 文件。Docker Compose 自身有 `.env` 插值规则，与本项目脚本不加载 `.env` 是两件事。
 
 ```bash
-docker compose run --rm --service-ports trader run --mode demo --symbols BTCUSDT,ETHUSDT --db /app/data/demo.db --host 0.0.0.0 --port 8000
+docker compose run --rm --service-ports trader run --mode demo --symbols BTCUSDT,ETHUSDT --db /app/data/workbench.db --host 0.0.0.0 --port 8000
 docker compose down
 ```
 
-运行 demo 示例前先停止占用同一端口的 paper 容器，并配置专用 Demo 凭证。`docker compose down` 只停止本地容器；在有真实模拟/生产仓位时，继续通过交易所核对仓位与保护单。
+运行第二个工作台前先停止占用同一端口的容器；在页面配置专用 Demo 凭证后再点击启动。`docker compose down` 只停止本地容器；在有真实模拟/生产仓位时，继续通过交易所核对仓位与保护单。
 
 ## 只下载历史或执行本地回测
 
-常规 `run` 已自动检查和补齐历史，不要求先执行 bootstrap。若只想预下载，可使用同一份目标数据库，让后续启动复用缓存：
+在工作台点击启动引擎后会自动检查和补齐历史，不要求先执行 bootstrap。若只想预下载，可使用同一份目标数据库，让后续启动复用缓存：
 
 ```powershell
 .\.venv\Scripts\bitget-trade.exe bootstrap --symbols all --db data\paper.db
-.\.venv\Scripts\bitget-trade.exe run --mode paper --symbols all --db data\paper.db
+.\.venv\Scripts\bitget-trade.exe run --mode paper --symbols all --db data\workbench.db --auto-start --open-browser
 ```
 
 离线回测要求调用者提供完整输入，程序不会用假零资金费补齐缺失资料：

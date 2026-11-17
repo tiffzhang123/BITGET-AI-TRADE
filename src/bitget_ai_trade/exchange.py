@@ -316,7 +316,10 @@ class BitgetRestExchange:
             raise ExecutionBlocked("stop amendment cannot weaken protection")
         self._request("POST", "/api/v2/mix/order/modify-tpsl-order", {"marginCoin": "USDT", "productType": "USDT-FUTURES", "symbol": symbol, "orderId": stop_id, "triggerPrice": str(trigger_price), "triggerType": "mark_price", "executePrice": "0", "size": str(quantity)})
         confirmation = self.query_stop(stop_id, symbol)
-        if not confirmation or not confirmation.active or confirmation.trigger_price != trigger_price or confirmation.quantity < quantity:
+        if (not confirmation or not confirmation.active or not confirmation.native
+            or confirmation.stop_id != stop_id or confirmation.symbol != symbol
+            or confirmation.side != previous.side
+            or confirmation.trigger_price != trigger_price or confirmation.quantity < quantity):
             raise UnknownOutcome("amended native stop not confirmed")
         return confirmation
 

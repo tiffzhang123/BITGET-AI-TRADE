@@ -208,11 +208,23 @@ class LiveRuntime:
         self.public_ws = self.private_ws = None
         self._public_current = self._private_current = False
         self._rest_reconciled = self._account_verified = self._stop_probe_ok = False
+        self._runtime_error: str | None = None
+        self.heartbeat_ms = self.clock_ms()
+        self.tick_path_complete = True
+        self.tick_metrics = {"received_ms": None, "processed_ms": None, "exchange_ms": None,
+                             "receive_lag_ms": None, "processing_lag_ms": None, "overflow_count": 0}
+        self._diagnostic_sync_ms: int | None = None
+        self._checks = {key: {"state": "pending", "reason": "等待实际探测", "checked_at_ms": None}
+            for key in ("environment", "credentials", "authentication", "classic_account", "one_way_mode", "crossed_margin",
+                        "clock", "contracts", "precision", "tiers", "rwa_filter", "history", "public_stream", "private_stream",
+                        "market_freshness", "account_balance", "positions", "working_orders", "fills", "native_plans", "local_diff",
+                        "unknown_outcomes", "protection_coverage", "engine")}
         self._metadata_ms = self._last_reconcile_ms = 0
         self._user_halted = False
         self._ticks = queue.Queue(maxsize=10_000)
         self._defer_native_sync = False
         self._native_dirty: set[str] = set()
+        self._next_stop_sync_ms: dict[str, int] = {}
         self.clock_offset_ms = None
         self.feed_status = "等待自动初始化"
         self.halted = True
@@ -237,6 +249,7 @@ class LiveRuntime:
         self._cost_start_ms = self.store.get_state("exchange_cost_start_ms", self.clock_ms())
         self.store.set_state("exchange_cost_start_ms", self._cost_start_ms)
         fingerprint = hashlib.sha256(credentials.key.encode()).hexdigest()
+        self._account_fingerprint = fingerprint
         previous_account = self.store.get_state("exchange_account_fingerprint")
         if previous_account is not None and previous_account != fingerprint:
             raise ExecutionBlocked("database belongs to a different API account")
@@ -300,12 +313,18 @@ class LiveRuntime:
 
     def _stream_health(self, private: bool, current: bool) -> None:
         with self._lock:
+            key = "private_stream" if private else "public_stream"
+            previous = self._checks[key]["state"]
+            self._checked(key, "passed" if current else "failed" if previous in {"passed", "failed"} else "pending",
+                "登录及全部订阅ACK已确认" if current else "连接中断，等待重新登录/全部订阅ACK")
             if private:
                 self._private_current = current
             else:
                 self._public_current = current
             if not current:
                 self._rest_reconciled = False
+                if not private:
+                    self.tick_path_complete = False
             self._dirty.set()
 
     def _private_message(self, message: dict) -> None:
@@ -323,10 +342,13 @@ class LiveRuntime:
             if symbol in self.instruments:
                 try:
                     self._ticks.put_nowait((symbol, D(str(row["lastPr"])), ts,
-                        D(str(row.get("markPrice", row["lastPr"])))))
+                        D(str(row.get("markPrice", row["lastPr"]))), self.clock_ms()))
                 except queue.Full:
                     self._public_current = False
                     self._rest_reconciled = False
+                    self.tick_path_complete = False
+                    self.tick_metrics["overflow_count"] += 1
+                    self._dirty.set()
                     raise ExecutionBlocked("ticker queue overflow; exposure blocked")
 
     def _socket_start(self) -> None:
@@ -378,13 +400,21 @@ class LiveRuntime:
 
     def _probe_account(self, *, full: bool = True) -> None:
         self._ensure_clock()
-        accounts = self.exchange.accounts()
+        try:
+            accounts = self.exchange.accounts()
+        except Exception as exc:
+            self._checked("authentication", "failed", "签名账户请求失败：" + type(exc).__name__)
+            raise
+        self._checked("authentication", "passed", "签名私有账户端点请求成功")
         usdt = [a for a in accounts if a.get("marginCoin") == "USDT"]
         if len(usdt) != 1:
             raise ExecutionBlocked("classic USDT account is not uniquely identified")
+        self._checked("classic_account", "passed", "经典v2端点已返回唯一USDT保证金账户")
         for symbol in self.instruments if full else []:
             self._ensure_clock()
             account = self.exchange.account(symbol)
+            self._checked("one_way_mode", "passed" if account.get("posMode") == "one_way_mode" else "failed", "逐合约实际账户持仓模式检查")
+            self._checked("crossed_margin", "passed" if account.get("marginMode") == "crossed" else "failed", "逐合约实际账户共享保证金模式检查")
             if account.get("posMode") != "one_way_mode" or account.get("marginMode") != "crossed":
                 raise ExecutionBlocked("set Bitget classic account to one-way crossed before starting")
         self.account = usdt[0]
@@ -392,6 +422,7 @@ class LiveRuntime:
             raise ExecutionBlocked("exchange account balance fields missing")
         if not all(D(str(self.account[k])).is_finite() for k in ("accountEquity", "available")):
             raise ExecutionBlocked("nonfinite exchange balances")
+        self._checked("account_balance", "passed", "真实账户权益与可用保证金已验证")
         self._account_verified = True
         # This is endpoint capability verification, not a claim that any demo
         # order has been accepted. Every actual fill still requires strict SL readback.
@@ -423,6 +454,8 @@ class LiveRuntime:
         if not self.instruments:
             raise ExecutionBlocked("no approved perpetual instruments")
         self._metadata_ms = self.clock_ms()
+        for key in ("contracts", "precision", "tiers", "rwa_filter"):
+            self._checked(key, "passed", "官方合约精度、档位与资产分类已逐合约验证")
         self._probe_account()
         self.feed_status = "官方100天历史初始化中"
         for symbol in self.instruments:
@@ -543,6 +576,15 @@ class LiveRuntime:
             owned = self.position_intents.setdefault(symbol, [])
             if snapshot.client_oid not in owned:
                 owned.append(snapshot.client_oid)
+            raw = self.store.get_intent(snapshot.client_oid) or {}
+            identity = {"account": self._account_fingerprint, "environment": self.mode,
+                "symbol": symbol, "side": "buy" if p.side == 1 else "sell",
+                "lifecycle_ms": p.fill_time_ms, "purpose": "native_loss", "venue_id": raw.get("stop_id")}
+            if raw.get("protection_identity", identity) != identity:
+                self.coordinator.halt("fill protection belongs to a different position lifecycle")
+                raise ExecutionBlocked("native protection lifecycle mismatch")
+            if raw:
+                self.store.update_intent(snapshot.client_oid, raw["status"], protection_identity=identity)
             self.applied[snapshot.client_oid] = {"quantity": str(total), "notional": str(nominal)}
             self.store.event("EXCHANGE_STRATEGY_FILL", {"client_oid": snapshot.client_oid,
                 "symbol": symbol, "quantity": qty, "price": price, "layer": index})
@@ -550,6 +592,19 @@ class LiveRuntime:
             self.pending.pop(snapshot.client_oid, None)
 
     def reconcile(self) -> None:
+        with self._lock:
+            for key in ("positions", "working_orders", "fills", "native_plans", "local_diff", "unknown_outcomes", "protection_coverage"):
+                self._checks[key] = {"state": "pending", "reason": "本次实际对账尚未完成", "checked_at_ms": None}
+            try:
+                self._reconcile()
+            except Exception as exc:
+                self._rest_reconciled = False
+                self._checked("local_diff", "failed", "实际对账未完成：" + type(exc).__name__)
+                if self.store.get_state("execution_halt"):
+                    self._checked("unknown_outcomes", "failed", "执行异常待核验，禁止据旧证据继续操作")
+                raise
+
+    def _reconcile(self) -> None:
         with self._lock:
             self._rest_reconciled = False
             for raw in self.store.intents():
@@ -590,6 +645,7 @@ class LiveRuntime:
             self._probe_account(full=False)
             self._last_reconcile_ms = self.clock_ms()
             self._rest_reconciled = True
+            self._audit_venue()
             self._save()
 
     def _close_position(self, symbol: str) -> None:
@@ -638,7 +694,10 @@ class LiveRuntime:
         self._save()
 
     def _add(self, p: Position, price: Decimal, timestamp: int) -> None:
-        if self.halted or self.store.get_state("execution_halt") or any(
+        if self.halted:
+            p.add_attempted = True  # A crossed threshold while paused is consumed, never chased on resume.
+            return
+        if self.store.get_state("execution_halt") or any(
             m["signal"]["symbol"] == p.symbol for m in self.pending.values()):
             return
         self._health(p.symbol).check()
@@ -674,27 +733,40 @@ class LiveRuntime:
             self._apply_snapshot(result)
         self._save()
 
-    def on_tick(self, symbol: str, price: Decimal, timestamp: int, *, mark_price: Decimal | None = None) -> None:
+    def on_tick(self, symbol: str, price: Decimal, timestamp: int, *, mark_price: Decimal | None = None,
+                received_ms: int | None = None) -> None:
         with self._lock:
             if not price.is_finite() or price <= 0:
                 raise ValueError("invalid live ticker price")
-            if timestamp <= self.tick_times.get(symbol, 0):
+            if timestamp < self.tick_times.get(symbol, 0):
                 return  # duplicated/out-of-order pushes cannot rewind trailing state
-            age = self.clock_ms() + (self.clock_offset_ms or 0) - timestamp
-            if not 0 <= age <= 3000:
+            now = self.clock_ms()
+            received_ms = now if received_ms is None else received_ms
+            age = now + (self.clock_offset_ms or 0) - timestamp
+            if age < 0:
                 self._rest_reconciled = False
+                return
+            self.tick_metrics.update(exchange_ms=timestamp, received_ms=received_ms, processed_ms=now,
+                receive_lag_ms=received_ms + (self.clock_offset_ms or 0) - timestamp,
+                processing_lag_ms=max(0, now-received_ms))
+            if self.tick_times.get(symbol) and timestamp-self.tick_times[symbol] > 10_000:
+                self.tick_path_complete = False
+            fresh = age <= 3000
+            if not fresh:
+                self._rest_reconciled = False
+            if timestamp == self.tick_times.get(symbol) and self.marks.get(symbol) == price:
                 return
             self.tick_times[symbol], self.marks[symbol] = timestamp, price
             p = self.positions.get(symbol)
             if p is None:
                 return
-            if _at_stop(p, price) or (mark_price is not None and _at_stop(p, mark_price)):
+            if fresh and (_at_stop(p, price) or (mark_price is not None and _at_stop(p, mark_price))):
                 self._exit(p, p.stop_reason, timestamp)
                 return
             if p.symbol not in MAJORS and p.best < D(".03") and not p.rebound_active and p.direction_return(price) <= D("-.03"):
                 p.rebound_active, p.reb_best = True, D("-.03")
             _update(p, price)
-            if p.next_add_price is not None and p.side * (price - p.next_add_price) >= 0:
+            if fresh and p.next_add_price is not None and p.side * (price - p.next_add_price) >= 0:
                 self._add(p, price, timestamp)
             if symbol in self.positions:
                 if self._defer_native_sync:
@@ -704,31 +776,68 @@ class LiveRuntime:
             self._save()
 
     def _sync_native_stops(self, p: Position) -> None:
+        # All amendments share the runtime writer lock. REST completion cannot
+        # race a newer tick or a new position lifecycle on the same symbol.
+        with self._lock:
+            self._sync_native_stops_locked(p)
+
+    def _sync_native_stops_locked(self, p: Position) -> None:
         if not self.position_intents.get(p.symbol):
             return
+        if self.positions.get(p.symbol) is not p:
+            raise ExecutionBlocked("stale position cannot amend protection")
         target = self.instruments[p.symbol].round_price(p.stop_price)
         try:
             for oid in self.position_intents.get(p.symbol, []):
                 raw = self.store.get_intent(oid) or {}
+                identity = {"account": self._account_fingerprint, "environment": self.mode,
+                    "symbol": p.symbol, "side": "buy" if p.side == 1 else "sell",
+                    "lifecycle_ms": p.fill_time_ms, "purpose": "native_loss", "venue_id": raw.get("stop_id")}
+                if (raw.get("symbol") != p.symbol or raw.get("side") != identity["side"]
+                    or raw.get("position_status") == "CLOSED"
+                    or raw.get("protection_identity", identity) != identity):
+                    raise UnknownOutcome("native stop ownership differs from position lifecycle")
                 recorded_target = D(raw.get("managed_stop_price", raw.get("stop_price", "0")))
                 if p.side * (target - recorded_target) <= 0:
+                    continue
+                # Preserve the newest target separately while coalescing REST
+                # updates. Every observed tick has already updated p.best.
+                version = int(raw.get("stop_target_version", 0))
+                if raw.get("target_stop_price") != str(target):
+                    version += 1
+                self.store.update_intent(oid, raw["status"], target_stop_price=str(target),
+                    stop_target_version=version, protection_identity=identity)
+                if self.clock_ms() < self._next_stop_sync_ms.get(oid, 0):
+                    self._native_dirty.add(p.symbol)
                     continue
                 stop_id = raw.get("stop_id")
                 if not stop_id:
                     raise UnknownOutcome("owned fill has no confirmed native stop")
                 confirmation = self.exchange.query_stop(stop_id, p.symbol)
-                if not confirmation or not confirmation.active:
+                if (not confirmation or not confirmation.active or not confirmation.native
+                    or confirmation.stop_id != stop_id or confirmation.symbol != p.symbol
+                    or confirmation.side != identity["side"]):
                     raise UnknownOutcome("owned native stop absent")
                 if p.side * (target - confirmation.trigger_price) <= 0:
+                    self.store.update_intent(oid, raw["status"], protection_identity=identity,
+                        managed_stop_price=str(confirmation.trigger_price),
+                        confirmed_stop_price=str(confirmation.trigger_price), stop_amend_pending=False)
                     continue  # Tick rounding must never loosen native protection.
                 quantity = D(raw.get("filled_quantity", str(confirmation.quantity)))
-                self.store.update_intent(oid, raw["status"], stop_amend_pending=True)
+                self._next_stop_sync_ms[oid] = self.clock_ms() + 1000
+                self.store.update_intent(oid, raw["status"], stop_amend_pending=True,
+                    target_stop_price=str(target), stop_target_version=version, protection_identity=identity)
                 confirmation = self.exchange.amend_stop(stop_id, p.symbol, target, quantity)
                 if (not confirmation or not confirmation.active or confirmation.symbol != p.symbol
+                    or not confirmation.native or confirmation.stop_id != stop_id
                     or confirmation.side != ("buy" if p.side == 1 else "sell")
                     or confirmation.trigger_price != target or confirmation.quantity < quantity):
                     raise UnknownOutcome("native trailing amendment readback mismatch")
+                current = self.store.get_intent(oid) or {}
+                if current.get("stop_target_version") != version or current.get("protection_identity") != identity:
+                    raise UnknownOutcome("stale native amendment acknowledgement")
                 self.store.update_intent(oid, raw["status"], managed_stop_price=str(target),
+                    confirmed_stop_price=str(target), stop_confirmed_version=version,
                     managed_stop_quantity=str(quantity), stop_amend_pending=False)
         except Exception as exc:  # noqa: BLE001 - fail closed at runtime safety boundary
             self.coordinator.halt("native trailing protection unconfirmed: " + type(exc).__name__)
@@ -763,6 +872,7 @@ class LiveRuntime:
             self._save()
 
     def poll_symbol(self, symbol: str, *, scan: bool = True) -> None:
+        self.heartbeat_ms = self.clock_ms()
         now = self.clock_ms() + (self.clock_offset_ms or 0)
         self.cache.put(symbol, self.public.latest(symbol), now)
         state = self.indicators[symbol]
@@ -776,6 +886,10 @@ class LiveRuntime:
             rows = self.cache.rows(symbol, start, end)
         for row in rows:
             self.on_candle(candle_from_row(symbol, row), scan=scan)
+
+    def request_reconcile(self) -> None:
+        """Schedule one audit on the existing writer; never start another worker."""
+        self._dirty.set()
 
     def halt(self) -> None:
         with self._lock:
@@ -868,17 +982,23 @@ class LiveRuntime:
 
     def _refresh_metadata(self) -> None:
         rows = {r.get("symbol"): r for r in self.public.contracts()}
+        valid_metadata = True
         for symbol in list(self.instruments):
             try:
                 self.instruments[symbol] = approved_instrument(rows.get(symbol, {}))
                 self.tiers[symbol] = [LeverageTier(int(r["leverage"]), D(r["endUnit"]),
                     int(r["level"]), D(r["startUnit"])) for r in self.public.tiers(symbol)]
             except (MarketError, KeyError, ValueError):
+                valid_metadata = False
                 self.tiers[symbol] = []
                 self.ready_symbols.discard(symbol)
                 self._alert("合约状态或档位失效；仅管理退出", symbol)
         self._probe_account()
         self._metadata_ms = self.clock_ms()
+        for key in ("contracts", "precision", "rwa_filter"):
+            self._checked(key, "passed" if valid_metadata else "failed", "官方元数据及分类已重新验证" if valid_metadata else "部分合约元数据或分类失效")
+        tiers_ok = all(self.tiers.get(symbol) for symbol in self.instruments)
+        self._checked("tiers", "passed" if tiers_ok else "failed", "官方杠杆档位已重新检查")
 
     def _run(self) -> None:
         try:
@@ -888,21 +1008,23 @@ class LiveRuntime:
             self._socket_start()
             last_poll = 0
             while not self._stop.wait(.5):
+                self.heartbeat_ms = self.clock_ms()
                 try:
                     self._ensure_clock()
                     self._defer_native_sync = True
                     for _ in range(1000):
                         try:
-                            symbol, price, ts, mark = self._ticks.get_nowait()
+                            symbol, price, ts, mark, received_ms = self._ticks.get_nowait()
                         except queue.Empty:
                             break
-                        self.on_tick(symbol, price, ts, mark_price=mark)
+                        self.on_tick(symbol, price, ts, mark_price=mark, received_ms=received_ms)
                     self._defer_native_sync = False
                     with self._lock:
-                        for symbol in sorted(self._native_dirty):
+                        dirty_symbols = sorted(self._native_dirty)
+                        self._native_dirty.clear()
+                        for symbol in dirty_symbols:
                             if symbol in self.positions:
                                 self._sync_native_stops(self.positions[symbol])
-                        self._native_dirty.clear()
                         if self.clock_ms() - self._funding_attempt_ms > 60_000:
                             self._funding_attempt_ms = self.clock_ms()
                             try:
@@ -941,6 +1063,7 @@ class LiveRuntime:
                         self._alert("交易对账/保护失败：" + type(exc).__name__)
                         self._stop.wait(1)
         except Exception as exc:  # noqa: BLE001 - fail closed at runtime safety boundary
+            self._runtime_error = type(exc).__name__
             self._alert("启动失败：" + type(exc).__name__ + ": " + str(exc))
             self.feed_status = "交易所模式启动失败；未绕过验收"
             self.halted = True
@@ -950,10 +1073,14 @@ class LiveRuntime:
             if self.private_ws:
                 self.private_ws.stop()
 
-    def start(self) -> None:
+    def start(self, paused: bool = False) -> None:
         if self.thread and self.thread.is_alive():
             return
+        if paused:
+            self.halted = True
+            self._user_halted = True
         self._stop.clear()
+        self.heartbeat_ms = self.clock_ms()
         self.thread = threading.Thread(target=self._run, daemon=True, name="bitget-exchange-runtime")
         self.thread.start()
 
@@ -969,14 +1096,264 @@ class LiveRuntime:
             self.halt()
             self._save()
 
+    def _checked(self, key: str, state: str, reason: str) -> None:
+        self._checks[key] = {"state": state, "reason": reason, "checked_at_ms": self.clock_ms()}
+
+    def _audit_venue(self) -> dict:
+        """Independent signed reads only: no cancellation, protection or fills writes.
+
+        This audit is also the atomic safe-stop precondition. It deliberately
+        avoids coordinator.reconcile(), whose expiry/protection recovery mutates
+        orders, so asking whether stopping is safe cannot cancel a working order.
+        """
+        domain = ("account_balance", "positions", "working_orders", "fills", "native_plans",
+                  "local_diff", "unknown_outcomes", "protection_coverage")
+        for key in domain:
+            self._checks[key] = {"state": "pending", "reason": "本次独立REST核对尚未完成", "checked_at_ms": None}
+        stage = "authentication"
+        blockers = []
+        try:
+            self._ensure_clock()
+            accounts = self.exchange.accounts()
+            usdt = [row for row in accounts if row.get("marginCoin") == "USDT"]
+            if len(usdt) != 1:
+                raise ExecutionBlocked("account identity ambiguous")
+            self._checked("authentication", "passed", "签名私有账户请求已成功")
+            self._checked("classic_account", "passed", "经典v2 USDT账户端点返回唯一保证金账户")
+            stage = "account_balance"
+            if not all(k in usdt[0] and D(str(usdt[0][k])).is_finite() for k in ("accountEquity", "available")):
+                raise ExecutionBlocked("account balances invalid")
+            self._checked(stage, "passed", "真实账户权益及可用保证金已读取")
+            stage = "positions"
+            rows = self.exchange.positions()
+            if not isinstance(rows, list):
+                raise ExecutionBlocked("position response missing")
+            venue = {}
+            for row in rows:
+                qty = D(str(row["total"]))
+                if not qty.is_finite() or qty < 0:
+                    raise ExecutionBlocked("invalid position quantity")
+                if not qty:
+                    continue
+                symbol = str(row["symbol"]).upper()
+                side = 1 if row.get("holdSide") == "long" else -1 if row.get("holdSide") == "short" else 0
+                if row.get("posMode") != "one_way_mode":
+                    self._checked("one_way_mode", "failed", "实际持仓账户已不是单向模式")
+                if row.get("marginMode") != "crossed":
+                    self._checked("crossed_margin", "failed", "实际持仓账户已不是共享保证金")
+                if not side or symbol in venue or row.get("posMode") != "one_way_mode" or row.get("marginMode") != "crossed":
+                    raise ExecutionBlocked("position identity or mode mismatch")
+                venue[symbol] = side * qty
+            self._checked(stage, "passed", f"真实持仓快照已读取：{len(venue)}个非零仓位")
+            if venue or self.positions:
+                blockers.append("positions")
+            local = {symbol: p.side * p.quantity for symbol, p in self.positions.items()}
+            diff = local != venue
+            intents = self.store.intents()
+            known = {row["client_oid"]: row for row in intents}
+            stage = "working_orders"
+            orders = self.exchange.open_orders()
+            if not isinstance(orders, list):
+                raise ExecutionBlocked("working orders missing")
+            working_ids = set()
+            for order in orders:
+                oid = str(order.get("clientOid", ""))
+                raw = known.get(oid)
+                if (not raw or oid in working_ids or not order.get("orderId")
+                    or str(order.get("symbol", "")).upper() != raw["symbol"]):
+                    raise ExecutionBlocked("unowned or conflicting working order")
+                if raw.get("order_id") and str(order.get("orderId", raw["order_id"])) != str(raw["order_id"]):
+                    raise ExecutionBlocked("working order identity mismatch")
+                working_ids.add(oid)
+            self._checked(stage, "passed", f"真实普通挂单已读取并核对归属：{len(orders)}笔")
+            if orders or self.pending:
+                blockers.append("working_orders")
+            active_states = {"PENDING_SEND", "CREATED", "UNKNOWN", "NEW", "PARTIALLY_FILLED"}
+            owned = {oid for ids in self.position_intents.values() for oid in ids}
+            candidates = [row for row in intents if row["client_oid"] in owned or row["client_oid"] in self.pending
+                          or row["status"] in active_states or row.get("position_status") == "OPEN"
+                          or row.get("stop_pending") or row.get("stop_amend_pending")]
+            stage = "fills"
+            with self.store._lock:
+                local_fills = {(json.loads(row[0]).get("symbol"), json.loads(row[0])["fill_id"]): json.loads(row[0])
+                               for row in self.store.conn.execute("SELECT payload FROM fills")}
+                exits = [(row[0][5:], json.loads(row[1])) for row in self.store.conn.execute(
+                    "SELECT key,value FROM state WHERE key LIKE 'exit:%'")]
+            unknown = bool(self.store.get_state("execution_halt"))
+            count = 0
+            for raw in candidates:
+                snapshot = self.exchange.query_order(raw["client_oid"], raw["symbol"])
+                if snapshot is None or snapshot.status == "UNKNOWN":
+                    unknown = True
+                    raise UnknownOutcome("order outcome not confirmed")
+                if snapshot.client_oid != raw["client_oid"] or (raw.get("order_id") and str(raw["order_id"]) != snapshot.order_id):
+                    raise UnknownOutcome("order identity mismatch")
+                if not D(0) <= snapshot.filled_quantity <= D(raw["quantity"]):
+                    raise UnknownOutcome("invalid order cumulative")
+                if sum((f.quantity for f in snapshot.fills), D(0)) != snapshot.filled_quantity:
+                    raise UnknownOutcome("fills cumulative differs from order")
+                ids = set()
+                for fill in snapshot.fills:
+                    if (fill.fill_id in ids or fill.client_oid != raw["client_oid"] or fill.order_id != snapshot.order_id
+                        or fill.symbol != raw["symbol"] or fill.side != raw["side"]):
+                        raise UnknownOutcome("fill identity mismatch")
+                    ids.add(fill.fill_id)
+                    old = local_fills.get((fill.symbol, fill.fill_id))
+                    if (not old or old.get("client_oid") != fill.client_oid or old.get("order_id") != fill.order_id
+                        or old.get("side") != fill.side or D(old["quantity"]) != fill.quantity or D(old["price"]) != fill.price):
+                        diff = True
+                count += len(ids)
+                if D(raw.get("filled_quantity", "0")) != snapshot.filled_quantity or raw["status"] != snapshot.status:
+                    diff = True
+                if raw["status"] in {"PENDING_SEND", "CREATED", "UNKNOWN"} or raw.get("stop_pending") or raw.get("stop_amend_pending"):
+                    unknown = True
+            for oid, raw in exits:
+                if raw.get("status") != "FILLED":
+                    unknown = True
+                    if raw.get("symbol"):
+                        result = self.exchange.query_order(oid, raw["symbol"])
+                        if result is None or result.client_oid != oid or result.status != "FILLED":
+                            blockers.append("exit_unresolved")
+                    else:
+                        blockers.append("exit_identity_missing")
+            self._checked(stage, "passed", f"真实订单逐笔成交与累计数量已核验：{count}笔成交")
+            stage = "native_plans"
+            plans = self.exchange.pending_stops()
+            if not isinstance(plans, list):
+                raise ExecutionBlocked("native plans missing")
+            known_stops = {str(row["stop_id"]): row for row in intents if row.get("stop_id")}
+            plan_ids = set()
+            for plan in plans:
+                plan_id = str(plan.get("orderId", ""))
+                if not plan_id or plan_id in plan_ids:
+                    raise ExecutionBlocked("native plan identity missing or duplicated")
+                plan_ids.add(plan_id)
+                oid = str(plan.get("clientOid", ""))
+                raw = known_stops.get(str(plan.get("orderId", ""))) or known.get(oid) or known.get(oid.removesuffix("_sl"))
+                if raw is None or str(plan.get("symbol", "")).upper() != raw["symbol"]:
+                    raise ExecutionBlocked("native plan ownership mismatch")
+            self._checked(stage, "passed", f"真实原生条件单已读取并核对归属：{len(plans)}笔")
+            if plans:
+                blockers.append("native_plans")
+            stage = "protection_coverage"
+            for symbol, position in self.positions.items():
+                covered, stop_ids = D(0), set()
+                for oid in self.position_intents.get(symbol, []):
+                    raw = known.get(oid, {})
+                    stop_id = raw.get("stop_id")
+                    if not stop_id or stop_id in stop_ids:
+                        raise ExecutionBlocked("protection identity missing or duplicated")
+                    confirmation = self.exchange.query_stop(stop_id, symbol)
+                    expected = D(raw.get("managed_stop_price", raw.get("stop_price", "0")))
+                    local_stop = self.instruments[symbol].round_price(position.stop_price)
+                    expected = max(expected, local_stop) if position.side == 1 else min(expected, local_stop)
+                    required = D(raw.get("filled_quantity", "0"))
+                    if (not confirmation or not confirmation.native or not confirmation.active
+                        or confirmation.symbol != symbol or confirmation.side != ("buy" if position.side == 1 else "sell")
+                        or confirmation.quantity < required or position.side * (confirmation.trigger_price - expected) < 0):
+                        raise ExecutionBlocked("native protection coverage not confirmed")
+                    stop_ids.add(stop_id)
+                    covered += min(required, confirmation.quantity)
+                if covered < position.quantity:
+                    raise ExecutionBlocked("native protection undercovers actual position")
+            self._checked(stage, "passed", "每层真实原生止损方向/数量/价格已回读" if self.positions else "真实空仓；无待保护数量")
+            self._checked("unknown_outcomes", "failed" if unknown else "passed",
+                          "存在未知发送/撤单/退出/保护状态或执行停机待审查" if unknown else "无待查UNKNOWN订单或保护状态")
+            self._checked("local_diff", "failed" if diff else "passed",
+                          "真实仓位/订单/逐笔成交与本地记录有差异" if diff else "真实仓位、订单累计与本地逐笔成交一致")
+            if unknown:
+                blockers.append("unknown_outcomes")
+            if diff:
+                blockers.append("local_diff")
+            if not unknown and not diff:
+                self._diagnostic_sync_ms = self.clock_ms()
+            return {"safe": not blockers, "blockers": list(dict.fromkeys(blockers))}
+        except Exception as exc:  # noqa: BLE001 - a partial audit cannot authorize a stop
+            self._checked(stage, "failed", "独立REST核验失败：" + type(exc).__name__)
+            if isinstance(exc, UnknownOutcome):
+                self._checked("unknown_outcomes", "failed", "订单/成交身份或累计结果尚未确认")
+            self._checked("local_diff", "pending", "本次完整独立对账未完成")
+            self._rest_reconciled = False
+            return {"safe": False, "blockers": list(dict.fromkeys([*blockers, stage, "unreconciled"]))}
+
+    def diagnostics(self) -> dict:
+        """Return actual probe evidence, keeping never-probed checks pending."""
+        with self._lock:
+            now = self.clock_ms()
+            checks = {key: dict(value) for key, value in self._checks.items()}
+            def current(key, state, reason, checked=None):
+                checks[key] = {"state": state, "reason": reason, "checked_at_ms": checked}
+            environment = bool(getattr(self.exchange, "sandbox", False)) == (self.mode == "demo") and not self.exchange.is_paper
+            current("environment", "passed" if environment else "failed", "REST/WS交易环境与运行模式一致" if environment else "交易环境不一致", now)
+            credentials = all((self.credentials.key, self.credentials.secret, self.credentials.passphrase))
+            current("credentials", "passed" if credentials else "pending", "三项API凭证已提供；不代表认证成功" if credentials else "等待API凭证", now)
+            checked = self.exchange.clock_checked_ms
+            clock_ok = checked is not None and 0 <= now - checked < 60_000 and self.clock_offset_ms is not None and abs(self.clock_offset_ms) <= 1000
+            current("clock", "passed" if clock_ok else "pending" if checked is None else "failed", "官方时钟偏差与同步时效有效" if clock_ok else "官方时钟尚未同步或已过期/偏差超限", checked)
+            for key in ("contracts", "precision", "tiers", "rwa_filter"):
+                if checks[key]["state"] == "passed" and now - (checks[key]["checked_at_ms"] or 0) >= HOUR:
+                    current(key, "pending", "官方元数据已过期，等待重新验证", checks[key]["checked_at_ms"])
+            mature = [s for s, state in self.indicators.items() if state.completed_hours >= 2327 and not state.gap_detected]
+            history_ok = bool(self.instruments) and set(self.instruments).issubset(mature)
+            current("history", "passed" if history_ok else "pending", f"连续完整小时≥2327：{len(mature)}/{len(self.instruments)}", now if self.indicators else None)
+            live_times = [self.tick_times.get(s, 0) for s in self.ready_symbols]
+            fresh = bool(live_times) and all(0 <= now + (self.clock_offset_ms or 0) - ts <= 3000 for ts in live_times)
+            current("market_freshness", "passed" if fresh else "pending" if not any(live_times) else "failed", "全部启用标的ticker新鲜" if fresh else "等待全部启用标的新鲜ticker", min(live_times) if live_times else None)
+            for key in ("account_balance", "positions", "working_orders", "fills", "native_plans", "local_diff", "unknown_outcomes", "protection_coverage"):
+                if checks[key]["state"] == "passed" and now - (checks[key]["checked_at_ms"] or 0) > 15_000:
+                    current(key, "pending", "私有REST证据超过15秒，等待实际重新对账", checks[key]["checked_at_ms"])
+            unresolved = any(row["status"] in {"UNKNOWN", "PENDING_SEND", "CREATED"} or row.get("stop_pending")
+                             or row.get("stop_amend_pending") for row in self.store.intents())
+            if unresolved or self.store.get_state("execution_halt"):
+                current("unknown_outcomes", "failed", "持久记录存在未知结果或执行异常待审查", now)
+            alive = bool(self.thread and self.thread.is_alive())
+            current("engine", "failed" if self._runtime_error else "passed" if alive or self._stop.is_set() else "pending", "运行线程错误：" + self._runtime_error if self._runtime_error else "运行中（允许暂停新风险）" if alive else "已停止" if self._stop.is_set() else "等待启动", now)
+            return {"mode": self.mode, "checks": checks, "last_sync_ms": self._diagnostic_sync_ms}
+
+    def stop_safety(self) -> dict:
+        with self._lock:
+            result = self._audit_venue()
+            if result["safe"]:
+                result = self._audit_venue()  # Two independent flat snapshots before stopping the writer.
+            if self._runtime_error:
+                result = {"safe": False, "blockers": list(dict.fromkeys([*result["blockers"], "engine_error"]))}
+            return result
+
+    def safe_stop(self) -> dict:
+        with self._lock:
+            safety = self.stop_safety()
+            if not safety["safe"]:
+                raise ExecutionBlocked("安全停止被阻断：" + ", ".join(safety["blockers"]))
+            self.halted = True
+            self._user_halted = True
+            self._stop.set()
+            self._save()
+        if self.public_ws:
+            self.public_ws.stop()
+        if self.private_ws:
+            self.private_ws.stop()
+        if self.thread and self.thread is not threading.current_thread():
+            self.thread.join(timeout=25)
+            if self.thread.is_alive():
+                raise ExecutionBlocked("运行线程仍在结束；保留引擎并继续等待")
+        return {"safe": True, "blockers": []}
+
     def snapshot(self) -> dict:
         with self._lock:
             positions = []
             for s, p in self.positions.items():
                 mark = self.marks.get(s, p.avg_price)
+                protections = [self.store.get_intent(oid) or {} for oid in self.position_intents.get(s, [])]
+                confirmed = [D(raw["confirmed_stop_price"]) for raw in protections if raw.get("confirmed_stop_price")]
+                covered = sum((D(raw.get("protected_quantity", "0")) for raw in protections
+                    if raw.get("protection_status") == "PROTECTED"), D(0))
                 positions.append({"symbol": s, "side": "多" if p.side == 1 else "空",
                     "strategy": self.position_strategies.get(s), "quantity": str(p.quantity),
                     "entry_price": str(p.avg_price), "mark_price": str(mark), "stop_price": str(p.stop_price),
+                    "target_stop_price": str(self.instruments[s].round_price(p.stop_price)) if s in self.instruments else str(p.stop_price),
+                    "confirmed_stop_price": (min(confirmed) if p.side == 1 else max(confirmed)) if confirmed else None,
+                    "protection_confirmed": covered >= p.quantity and len(confirmed) == len(protections) and bool(protections),
+                    "protection_pending": any(raw.get("stop_amend_pending") or raw.get("stop_pending") for raw in protections),
                     "pnl": str(p.side * p.quantity * (mark - p.avg_price)), "reason": p.stop_reason,
                     "layers": clean([asdict(x) for x in p.layers])})
             readiness = self.readiness()
@@ -993,6 +1370,9 @@ class LiveRuntime:
                 "events": self.store.events(100), "bootstrap": list(self.bootstrap.values()),
                 "monitoring_count": self.monitoring_count, "ready_symbols": len(self.ready_symbols),
                 "feed": {"status": self.feed_status, "last_bar_ms": self.last_bar_ms,
+                    "heartbeat_ms": self.heartbeat_ms, "tick_queue_depth": self._ticks.qsize(),
+                    "tick_queue_capacity": self._ticks.maxsize, "tick_path_complete": self.tick_path_complete,
+                    "tick_metrics": dict(self.tick_metrics),
                     "clock_offset_ms": self.clock_offset_ms, "public_ws": self._public_current,
                     "private_ws": self._private_current, "rest_reconciled": self._rest_reconciled},
                 "costs": self.costs(), "equity_curve": [], "maturity": {"adapter": "自研Bitget classic v2，原生止损逐笔readback",

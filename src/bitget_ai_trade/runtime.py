@@ -6,18 +6,38 @@ from __future__ import annotations
 
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import asdict, replace
-from itertools import groupby
 from decimal import Decimal
+from itertools import groupby
 
-from .market import (BAR_MS, BitgetPublic, Bootstrapper, CandleCache, Instrument,
-                     MarketError, approved_instrument)
+from .execution import ExecutionBlocked
+from .market import (
+    BAR_MS,
+    BitgetPublic,
+    Bootstrapper,
+    CandleCache,
+    Instrument,
+    MarketError,
+    approved_instrument,
+)
 from .store import SQLiteStore, clean
-from .strategy import (COOLDOWN, FEE_RATE, Candle, IndicatorState, LeverageTier,
-                       Position, Signal, Sizing, evaluate_bar, size_entry, slippage_cash)
+from .strategy import (
+    COOLDOWN,
+    FEE_RATE,
+    Candle,
+    IndicatorState,
+    LeverageTier,
+    Position,
+    Signal,
+    Sizing,
+    evaluate_bar,
+    size_entry,
+    slippage_cash,
+)
 
 D = Decimal
+_INITIAL_WALLET = D("10000")
 STRATEGIES = {"V004精选": D("0"), "V005": D(".05")}
 
 
@@ -39,7 +59,7 @@ def parse_sizing(data: dict) -> Sizing:
 class Runtime:
     mode = "paper"
 
-    def __init__(self, store: SQLiteStore, *, strategy: str = "V005", initial_wallet: Decimal = D("10000"),
+    def __init__(self, store: SQLiteStore, *, strategy: str = "V005", initial_wallet: Decimal = _INITIAL_WALLET,
                  symbols: list[str] | None = None, public: BitgetPublic | None = None,
                  clock_ms=None, replay: bool = False, fixed_margin: Decimal | None = None) -> None:
         if strategy not in STRATEGIES:
@@ -56,6 +76,9 @@ class Runtime:
         self.fixed_margin = fixed_margin
         self._lock = threading.RLock()
         self._stop = threading.Event()
+        self._runtime_error: str | None = None
+        self._last_sync_ms: int | None = None
+        self.heartbeat_ms = self.clock_ms()
         self.thread: threading.Thread | None = None
         self.requested_symbols = symbols
         self.strategy, self.wallet = strategy, D(initial_wallet)
@@ -157,6 +180,7 @@ class Runtime:
                 "expires_at": p["deadline_ms"], "status": "NEW", "strategy": p["strategy"]} for s, p in self.pending.items()],
               "alerts": self.alerts[-20:], "events": self.store.events(100),
               "feed": {"status": self.feed_status, "last_bar_ms": self.last_bar_ms,
+                "heartbeat_ms": self.heartbeat_ms,
                 "lag_ms": self.clock_ms() - self.last_bar_ms if self.last_bar_ms else None,
                 "clock_offset_ms": self.clock_offset_ms}, "equity_curve": self.equity_curve[-1000:],
               "costs": {"fees": str(self.costs["fees"]), "slippage": str(self.costs["slippage"]),
@@ -415,11 +439,12 @@ class Runtime:
         rows = self.public.latest(symbol)
         self.cache.put(symbol, rows, server_ms)
         state = self.indicators[symbol]
-        cached = self.cache.rows(symbol, (state.last_open_ms or -BAR_MS) + BAR_MS, server_ms // BAR_MS * BAR_MS)
+        start = (state.last_open_ms if state.last_open_ms is not None else -BAR_MS) + BAR_MS
+        end = server_ms // BAR_MS * BAR_MS
+        cached = self.cache.rows(symbol, start, end)
         # >100 bars since bootstrap or outage requires historical backfill, never jump over an empty window.
-        if cached and state.last_open_ms is not None and int(cached[0][0]) != state.last_open_ms + BAR_MS:
-            start = state.last_open_ms + BAR_MS
-            end = server_ms // BAR_MS * BAR_MS
+        present = {int(row[0]) for row in cached}
+        if state.last_open_ms is not None and any(t not in present for t in range(start, end, BAR_MS)):
             for left in range(start, end, 200 * BAR_MS):
                 self.cache.put(symbol, self.public.history(symbol, left, min(end, left+200*BAR_MS)), server_ms)
             cached = self.cache.rows(symbol, start, end)
@@ -441,7 +466,7 @@ class Runtime:
         for symbol in sorted(self.ready_symbols):
             try:
                 candles.extend(self.collect_symbol(symbol))
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - retain local state and expose worker/feed failure
                 self._alert(f"行情中断：{type(exc).__name__}，该标的新信号暂停", symbol)
         # Deduplicate staged recovery bars vs handover polling, never scan old bars.
         unique = {(c.symbol,c.open_time_ms): c for c in candles}
@@ -510,13 +535,14 @@ class Runtime:
                 futures = {pool.submit(self._bootstrap_symbol, s): s for s in self.tiers}
                 last_poll = 0.0
                 while futures and not self._stop.is_set():
+                    self.heartbeat_ms = self.clock_ms()
                     done, _ = wait(futures, timeout=1, return_when=FIRST_COMPLETED)
                     for future in done:
                         symbol = futures.pop(future)
                         try:
                             if not future.result() and self.bootstrap[symbol].get("stage") == "failed":
                                 retry.add(symbol)
-                        except Exception as exc:
+                        except Exception as exc:  # noqa: BLE001 - retain local state and expose worker/feed failure
                             self._alert(f"初始化失败：{type(exc).__name__}；缓存保留可续传", symbol)
                             retry.add(symbol)
                     if time.monotonic()-last_poll > 15:
@@ -526,6 +552,7 @@ class Runtime:
                     return
             self.feed_status = "paper 官方行情监控"
             while not self._stop.is_set():
+                self.heartbeat_ms = self.clock_ms()
                 self._poll_ready()
                 if self.clock_ms() - self.last_funding_refresh > 3_600_000:
                     self._refresh_funding(list(self.ready_symbols))
@@ -556,14 +583,89 @@ class Runtime:
                             retry.remove(symbol)
                     except MarketError:
                         pass
-                self._stop.wait(15)
-        except Exception as exc:
+                for _ in range(15):
+                    if self._stop.wait(1):
+                        break
+                    self.heartbeat_ms = self.clock_ms()
+        except Exception as exc:  # noqa: BLE001 - retain local state and expose worker/feed failure
+            self._runtime_error = type(exc).__name__
             self.feed_status = "连接失败；本地状态已保留"
             self._alert(f"运行服务失败：{type(exc).__name__}：{exc}")
 
-    def start(self) -> None:
+    def diagnostics(self) -> dict:
+        """No private venue claims are made by the local simulator."""
+        with self._lock:
+            now = self.clock_ms()
+            checks = {}
+            def check(key, state, reason, checked=None):
+                checks[key] = {"state": state, "reason": reason, "checked_at_ms": checked}
+            check("environment", "passed", "本地 paper 模拟环境", now)
+            for key in ("credentials", "authentication", "classic_account", "one_way_mode", "crossed_margin",
+                        "private_stream", "account_balance", "positions", "working_orders", "fills",
+                        "native_plans", "local_diff", "unknown_outcomes", "protection_coverage"):
+                check(key, "simulated", "本地模拟状态；未探测真实私有账户", now)
+            has_contracts = bool(self.instruments)
+            check("contracts", "passed" if has_contracts else "pending",
+                  f"已验证官方合约 {len(self.instruments)} 个" if has_contracts else "等待官方合约元数据", now if has_contracts else None)
+            precision = has_contracts and all(min(i.price_step, i.quantity_step, i.min_quantity, i.min_notional) > 0
+                                               for i in self.instruments.values())
+            check("precision", "passed" if precision else "pending", "官方价格/数量/最低名义额精度", now if has_contracts else None)
+            tier_ok = has_contracts and all(self.tiers.get(symbol) for symbol in self.instruments)
+            check("tiers", "passed" if tier_ok else "pending", "逐合约杠杆档位完整" if tier_ok else "等待完整官方杠杆档位", now if self.tiers else None)
+            check("rwa_filter", "passed" if has_contracts else "pending", "已通过官方加密永续/RWA分类排除" if has_contracts else "等待官方资产分类", now if has_contracts else None)
+            mature = [symbol for symbol, state in self.indicators.items() if state.completed_hours >= 2327]
+            history_ok = bool(self.ready_symbols) and self.ready_symbols.issubset(mature)
+            check("history", "passed" if history_ok else "pending", f"连续完整小时≥2327：{len(mature)}/{len(self.instruments)}", now if self.indicators else None)
+            clock_ok = self.clock_offset_ms is not None and abs(self.clock_offset_ms) <= 1000
+            check("clock", "passed" if clock_ok else "pending" if self.clock_offset_ms is None else "failed",
+                  "官方时钟偏差≤1000ms" if clock_ok else "尚未同步官方时钟或偏差超限", now if self.clock_offset_ms is not None else None)
+            fresh = self.last_bar_ms is not None and 0 <= now + (self.clock_offset_ms or 0) - self.last_bar_ms <= 2 * BAR_MS
+            check("public_stream", "passed" if fresh else "pending" if self.last_bar_ms is None else "failed",
+                  "官方完整K线轮询新鲜" if fresh else "等待新鲜官方完整K线", self.last_bar_ms)
+            check("market_freshness", checks["public_stream"]["state"], checks["public_stream"]["reason"], self.last_bar_ms)
+            error = self._runtime_error
+            alive = bool(self.thread and self.thread.is_alive())
+            check("engine", "failed" if error else "passed" if alive or self._stop.is_set() else "pending",
+                  "运行线程错误：" + error if error else "运行中" if alive else "已停止" if self._stop.is_set() else "等待启动", now)
+            if fresh:
+                self._last_sync_ms = self.last_bar_ms
+            return {"mode": self.mode, "checks": checks, "last_sync_ms": self._last_sync_ms}
+
+    def stop_safety(self) -> dict:
+        """Read local state only; a blocked stop changes no orders or positions."""
+        with self._lock:
+            blockers = []
+            if self.positions:
+                blockers.append("positions")
+            if self.pending:
+                blockers.append("working_orders")
+            if self._recovery_bars:
+                blockers.append("recovery_in_progress")
+            if self._runtime_error:
+                blockers.append("engine_error")
+            return {"safe": not blockers, "blockers": blockers}
+
+    def safe_stop(self) -> dict:
+        with self._lock:
+            safety = self.stop_safety()
+            if not safety["safe"]:
+                raise ExecutionBlocked("安全停止被阻断：" + ", ".join(safety["blockers"]))
+            self.halted = True
+            self._stop.set()
+            self._save("SAFE_STOP_REQUESTED")
+        if self.thread and self.thread is not threading.current_thread():
+            self.thread.join(timeout=25)
+            if self.thread.is_alive():
+                raise ExecutionBlocked("运行线程仍在结束；保留引擎并继续等待")
+        return {"safe": True, "blockers": []}
+
+    def start(self, paused: bool = False) -> None:
         if self.thread and self.thread.is_alive():
             return
+        if paused:
+            self.halted = True
+        self._stop.clear()
+        self.heartbeat_ms = self.clock_ms()
         self.thread = threading.Thread(target=self._run, daemon=True, name="bitget-market")
         self.thread.start()
 

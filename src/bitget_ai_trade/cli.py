@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import sys
+import threading
 from collections import defaultdict
 from datetime import datetime
 from decimal import Decimal
@@ -34,15 +35,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="bitget-trade", description="Bitget经典USDT永续策略本地工作台")
     sub = parser.add_subparsers(dest="command", required=True)
     run = sub.add_parser("run", help="自动历史初始化、行情扫描与本地中文界面")
-    run.add_argument("--mode", choices=("paper", "demo", "live"), default="paper")
+    run.add_argument("--mode", choices=("paper", "demo", "live"), default=None)
     run.add_argument("--enable-live", action="store_true", help="显式启用真实资金环境（仍须所有健康检查）")
     run.add_argument("--acceptance-evidence", type=Path, help="live验收JSON文件，详见docs/实盘验收.md")
-    run.add_argument("--strategy", choices=("V004精选", "V005"), default="V005")
-    run.add_argument("--symbols", type=symbols_value, default=["all"])
+    run.add_argument("--strategy", choices=("V004精选", "V005"), default=None)
+    run.add_argument("--symbols", type=symbols_value, default=None)
     run.add_argument("--db", type=Path)
     run.add_argument("--host", choices=("127.0.0.1", "localhost", "::1", "0.0.0.0"), default="127.0.0.1")
     run.add_argument("--port", type=int, default=8000)
     run.add_argument("--initial-wallet", type=D, default=D("10000"), help="仅paper首次开户使用，重启不会重置")
+    run.add_argument("--auto-start", action="store_true", help="明确启动交易引擎；默认只打开待配置工作台")
+    run.add_argument("--open-browser", action="store_true", help="服务就绪后打开本机浏览器并在当前页面内存配对")
     boot = sub.add_parser("bootstrap", help="从Bitget官方源下载100天连续完成K线，可断点续传")
     boot.add_argument("--symbols", type=symbols_value, default=["all"])
     boot.add_argument("--db", type=Path, default=Path("data/paper.db"))
@@ -87,33 +90,101 @@ def run_command(args) -> int:
         raise ValueError("真实资金必须明确传入 --mode live --enable-live")
     if args.mode != "live" and args.enable_live:
         raise ValueError("--enable-live 仅适用于 --mode live")
-    if not os.getenv("BITGET_DASHBOARD_TOKEN"):
-        import secrets
-        os.environ["BITGET_DASHBOARD_TOKEN"] = secrets.token_urlsafe(24)
-        print("本次本地界面操作令牌（仅用于切换/暂停，请勿分享）：", os.environ["BITGET_DASHBOARD_TOKEN"])
-    db = args.db or Path(f"data/{args.mode}.db")
-    store = SQLiteStore(db)
-    try:
-        if args.mode == "paper":
-            runtime = Runtime(store, strategy=args.strategy, initial_wallet=args.initial_wallet, symbols=args.symbols)
-        else:
-            from .live_runtime import LiveRuntime
-            runtime = LiveRuntime(store, mode=args.mode, strategy=args.strategy, symbols=args.symbols,
-                credentials=_credentials(), enable_live=args.enable_live,
-                acceptance_evidence=_acceptance(args.acceptance_evidence))
-        from .web import create_app
-        import uvicorn
-        app = create_app(runtime)
-        print(f"模式 {args.mode}，策略 {args.strategy}，数据库 {db}。界面 http://{args.host}:{args.port}")
-        print("首次自动下载约100天官方历史；下载期间可在界面查看进度。Ctrl+C安全停止本地服务。")
-        runtime.start()
+    import secrets
+    from .process_lock import ProcessLock
+    from .supervisor import Supervisor, default_engine_factory
+    from .web import create_app
+
+    token = os.environ.get("BITGET_DASHBOARD_TOKEN") or secrets.token_urlsafe(32)
+    os.environ["BITGET_DASHBOARD_TOKEN"] = token
+    evidence = _acceptance(args.acceptance_evidence)
+    db = args.db or Path("data/workbench.db")
+
+    def factory(config, engine_store):
+        if config.mode == "paper":
+            return Runtime(engine_store, strategy=config.strategy, initial_wallet=args.initial_wallet,
+                           symbols=config.symbols)
+        return default_engine_factory(config, engine_store)
+
+    with ProcessLock(db):
+        store = SQLiteStore(db)
+        supervisor = None
         try:
-            uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
+            supervisor = Supervisor(store, mode=args.mode, strategy=args.strategy, symbols=args.symbols,
+                engine_factory=factory, enable_live=args.enable_live, acceptance_evidence=evidence)
+            credentials = _credentials()
+            if supervisor.mode != "paper" and any((credentials.key, credentials.secret, credentials.passphrase)):
+                supervisor.configure_connection(mode=supervisor.mode, symbols=supervisor.symbols,
+                    api_key=credentials.key, api_secret=credentials.secret, passphrase=credentials.passphrase)
+            display_host = "127.0.0.1" if args.host in {"0.0.0.0", "localhost"} else args.host
+            address = f"http://{'[' + display_host + ']' if ':' in display_host else display_host}:{args.port}"
+            print(f"本机工作台 {address}，设置数据库 {db}。")
+            print("在页面配置 API、模式与策略后点击启动；控制口令不会打印或写入磁盘。")
+            print("使用页面安全停止；Ctrl+C 会请求排空，仓位和未知订单清零后才退出，排空期间页面保持可用。")
+            _serve_workbench(create_app(supervisor), supervisor, args, address, token)
         finally:
-            runtime.stop()
-    finally:
-        store.close()
+            if supervisor is not None:
+                supervisor.close()
+            store.close()
     return 0
+
+
+def _serve_workbench(app, supervisor, args, address: str, token: str) -> None:
+    """Keep the web and exit manager alive when an ordinary signal requests drain."""
+    import uvicorn
+    from urllib.parse import urlencode
+
+    shutdown_requested = threading.Event()
+    watcher_stop = threading.Event()
+
+    class WorkbenchServer(uvicorn.Server):
+        def handle_exit(self, sig, frame):
+            # Avoid Uvicorn's second-Ctrl+C forced exit and signal replay: neither
+            # can establish exchange safety. OS hard termination remains outside
+            # the program's control and must not be described as a safe stop.
+            shutdown_requested.set()
+
+    server = WorkbenchServer(uvicorn.Config(app, host=args.host, port=args.port,
+        log_level="warning", access_log=False))
+
+    def watch():
+        browser_attempted = False
+        engine_start_attempted = False
+        drain_requested = False
+        while not watcher_stop.wait(.1):
+            if args.auto_start and server.started and not engine_start_attempted and not shutdown_requested.is_set():
+                engine_start_attempted = True
+                try:
+                    supervisor.start()
+                except Exception:
+                    print("自动启动未完成；页面仍可使用，请检查连接配置与实际自检结果。")
+            if args.open_browser and server.started and not browser_attempted:
+                browser_attempted = True
+                try:
+                    import webbrowser
+                    opened = webbrowser.open(address + "/#" + urlencode({"token": token}))
+                    if not opened:
+                        print("浏览器未自动打开；请检查本机默认浏览器后重新运行 --open-browser。")
+                except Exception:
+                    print("浏览器未自动打开；请检查本机默认浏览器后重新运行 --open-browser。")
+            if shutdown_requested.is_set():
+                try:
+                    if not drain_requested:
+                        supervisor.stop_engine()
+                        drain_requested = True
+                    if not supervisor.snapshot()["supervisor"]["running"]:
+                        server.should_exit = True
+                except Exception:
+                    # An unavailable audit must leave the manager and UI running.
+                    pass
+
+    watcher = threading.Thread(target=watch, name="local-workbench", daemon=True)
+    watcher.start()
+    try:
+        server.run()
+    finally:
+        watcher_stop.set()
+        watcher.join(timeout=2)
 
 
 def bootstrap_command(args) -> int:

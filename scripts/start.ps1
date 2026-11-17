@@ -1,16 +1,19 @@
-﻿[CmdletBinding()]
+[CmdletBinding()]
 param(
-    [ValidateSet("paper", "demo", "live")]
-    [string]$Mode = "paper",
-    [string]$Symbols = "all",
+    [ValidateSet("", "paper", "demo", "live")]
+    [string]$Mode = "",
+    [string]$Symbols = "",
     [string]$Db = "",
     [string]$HostName = "127.0.0.1",
     [ValidateRange(1, 65535)]
     [int]$Port = 8000,
-    [ValidateSet("V004精选", "V005")]
-    [string]$Strategy = "V005",
+    [ValidateSet("", "V004精选", "V005")]
+    [string]$Strategy = "",
     [string]$AcceptanceEvidence = "",
     [switch]$EnableLive,
+    [switch]$AutoStart,
+    [switch]$OpenBrowser,
+    [switch]$Reinstall,
     [switch]$SkipInstall
 )
 
@@ -23,13 +26,6 @@ if ($Mode -eq "live" -and -not $EnableLive) {
 }
 if ($EnableLive -and $Mode -ne "live") {
     throw "-EnableLive is only valid with -Mode live."
-}
-if ($Mode -ne "paper") {
-    foreach ($credentialName in @("BITGET_API_KEY", "BITGET_API_SECRET", "BITGET_API_PASSPHRASE")) {
-        if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($credentialName))) {
-            throw "Missing $credentialName. Set it in this terminal; this script does not load .env files."
-        }
-    }
 }
 
 Push-Location $projectRoot
@@ -53,24 +49,35 @@ try {
     & $venvPython -c "import sys; assert sys.version_info[:2] == (3, 12), 'Recreate .venv with Python 3.12'"
     if ($LASTEXITCODE -ne 0) { throw "Existing .venv is not Python 3.12; move it aside and rerun." }
 
-    if (-not $SkipInstall) {
+    $installMarker = Join-Path $projectRoot ".venv\workbench-installed.sha256"
+    $dependencyHash = (Get-FileHash -Algorithm SHA256 (Join-Path $projectRoot "pyproject.toml")).Hash
+    $installedHash = if (Test-Path $installMarker) { (Get-Content -Raw $installMarker).Trim() } else { "" }
+    $needsInstall = $Reinstall -or $installedHash -ne $dependencyHash
+    if (-not $SkipInstall -and $needsInstall) {
         & $venvPython -m pip install --upgrade pip
         if ($LASTEXITCODE -ne 0) { throw "pip upgrade failed." }
         & $venvPython -m pip install -e ".[dev,nautilus]"
         if ($LASTEXITCODE -ne 0) {
             throw "Dependency installation failed. See README: supported Python/platform wheels, WSL2 and Docker."
         }
+        Set-Content -Path $installMarker -Value $dependencyHash -Encoding ASCII
     }
-    if ([string]::IsNullOrWhiteSpace($Db)) { $Db = "data/$Mode.db" }
+    if ([string]::IsNullOrWhiteSpace($Db)) { $Db = "data/workbench.db" }
     $dbParent = Split-Path -Parent $Db
     if ($dbParent) { New-Item -ItemType Directory -Force -Path $dbParent | Out-Null }
 
-    $runArguments = @("-m", "bitget_ai_trade.cli", "run", "--mode", $Mode,
-        "--symbols", $Symbols, "--db", $Db, "--host", $HostName, "--port", "$Port", "--strategy", $Strategy)
+    $runArguments = @("-m", "bitget_ai_trade.cli", "run", "--db", $Db,
+        "--host", $HostName, "--port", "$Port")
+    if ($Mode) { $runArguments += @("--mode", $Mode) }
+    if ($Symbols) { $runArguments += @("--symbols", $Symbols) }
+    if ($Strategy) { $runArguments += @("--strategy", $Strategy) }
     if ($EnableLive) { $runArguments += "--enable-live" }
+    if ($AutoStart) { $runArguments += "--auto-start" }
+    if ($OpenBrowser) { $runArguments += "--open-browser" }
     if ($AcceptanceEvidence) { $runArguments += @("--acceptance-evidence", $AcceptanceEvidence) }
-    Write-Host "Mode=$Mode; symbols=$Symbols; dashboard=http://${HostName}:$Port; database=$Db"
-    Write-Host "Keep this terminal open. Ctrl+C stops the local process; it does not prove exchange positions are flat."
+    Write-Host "Local workbench: http://${HostName}:$Port; settings database=$Db"
+    Write-Host "Configure API and mode in the browser, then click Start. No environment variables are required."
+    Write-Host "Keep this window open. Use the page's Safe Stop before exiting; closing the process does not flatten exchange positions."
     & $venvPython @runArguments
     if ($LASTEXITCODE -ne 0) { throw "Runtime exited with code $LASTEXITCODE. Read the error above." }
 } finally {

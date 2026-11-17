@@ -1,30 +1,19 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Usage: ./scripts/start.sh [paper|demo|live] [all|BTCUSDT,ETHUSDT] [CLI run options...]
+# Starts the idle workbench; options pass to CLI run unchanged.
+# Legacy positional mode/symbols remain accepted as initial UI selections.
 project_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$project_root"
-mode="${1:-paper}"
-symbols="${2:-all}"
-if (( $# > 0 )); then shift; fi
-if (( $# > 0 )); then shift; fi
-case "$mode" in paper|demo|live) ;; *) echo "Mode must be paper, demo or live." >&2; exit 2;; esac
-if [[ "$mode" != paper ]]; then
-    for credential_name in BITGET_API_KEY BITGET_API_SECRET BITGET_API_PASSPHRASE; do
-        if [[ -z "${!credential_name:-}" ]]; then
-            echo "Missing $credential_name. Export it in this terminal; .env files are not loaded." >&2
-            exit 2
-        fi
-    done
-fi
-if [[ "$mode" == live ]]; then
-    enabled=0
-    for argument in "$@"; do
-        if [[ "$argument" == --enable-live ]]; then enabled=1; fi
-    done
-    if [[ "$enabled" != 1 ]]; then
-        echo "Live requires --enable-live and docs/实盘验收.md acceptance." >&2
-        exit 2
+run_options=()
+if (( $# > 0 )) && [[ "$1" != --* ]]; then
+    case "$1" in
+        paper|demo|live) run_options+=(--mode "$1"); shift ;;
+        *) echo "First positional argument must be paper, demo or live; or use CLI options." >&2; exit 2 ;;
+    esac
+    if (( $# > 0 )) && [[ "$1" != --* ]]; then
+        run_options+=(--symbols "$1")
+        shift
     fi
 fi
 
@@ -36,10 +25,18 @@ if [[ ! -x .venv/bin/python ]]; then
     python3.12 -m venv .venv
 fi
 .venv/bin/python -c 'import sys; assert sys.version_info[:2] == (3, 12), "Recreate .venv with Python 3.12"'
-if [[ "${BITGET_SKIP_INSTALL:-0}" != 1 ]]; then
+dependency_hash="$(.venv/bin/python -c 'import hashlib; from pathlib import Path; print(hashlib.sha256(Path("pyproject.toml").read_bytes()).hexdigest())')"
+installed_hash=""
+if [[ -f .venv/workbench-installed.sha256 ]]; then
+    installed_hash="$(tr -d '\r\n' < .venv/workbench-installed.sha256)"
+fi
+if [[ "${BITGET_SKIP_INSTALL:-0}" != 1 ]] && { [[ "$installed_hash" != "$dependency_hash" ]] || [[ "${BITGET_REINSTALL:-0}" == 1 ]]; }; then
     .venv/bin/python -m pip install --upgrade pip
     .venv/bin/python -m pip install -e '.[dev,nautilus]'
+    printf '%s\n' "$dependency_hash" > .venv/workbench-installed.sha256
 fi
 mkdir -p data
-echo "Mode=$mode; symbols=$symbols; default dashboard=http://127.0.0.1:8000; database=data/$mode.db"
-exec .venv/bin/python -m bitget_ai_trade.cli run --mode "$mode" --symbols "$symbols" --db "data/$mode.db" --host 127.0.0.1 --port 8000 "$@"
+echo "Local workbench: http://127.0.0.1:8000; settings database=data/workbench.db"
+echo "Configure API and mode in the browser, then click Start. No environment variables are required."
+echo "Keep this terminal open. Use the page's Safe Stop before exiting; stopping the process does not flatten positions."
+exec .venv/bin/python -m bitget_ai_trade.cli run --db data/workbench.db --host 127.0.0.1 --port 8000 "${run_options[@]}" "$@"

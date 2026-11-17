@@ -337,7 +337,9 @@ class ExecutionCoordinator:
             protective_price = confirmation is not None and (confirmation.trigger_price >= required_trigger if intent.side == "buy" else confirmation.trigger_price <= required_trigger)
             if not confirmation or not confirmation.native or not confirmation.active or confirmation.symbol != intent.symbol or confirmation.side != intent.side or confirmation.quantity < quantity or not protective_price:
                 raise UnknownOutcome("native stop read-back did not confirm full coverage")
-            self._protection_state(intent.client_oid, protection_status="PROTECTED", stop_id=stop_id, protected_quantity=str(quantity), position_status="OPEN")
+            self._protection_state(intent.client_oid, protection_status="PROTECTED", stop_id=stop_id,
+                protected_quantity=str(quantity), confirmed_stop_price=str(confirmation.trigger_price),
+                managed_stop_price=str(confirmation.trigger_price), position_status="OPEN")
         except (ExecutionBlocked, UnknownOutcome, VenueRejected, TimeoutError, ConnectionError, OSError):
             self.halt("native stop unconfirmed; reduce-only emergency exit required")
             # Cancel first so the remainder cannot refill after an emergency exit.

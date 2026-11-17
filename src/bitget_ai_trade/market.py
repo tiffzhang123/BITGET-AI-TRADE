@@ -138,8 +138,26 @@ class CandleCache:
             if high < max(opened, closed, low) or low > min(opened, closed, high):
                 raise MarketError("K线OHLC范围无效")
             valid.append((symbol, t, *map(str, values), str(volume)))
+        conflicts = []
         with self.store.transaction():
-            self.store.conn.executemany("INSERT OR IGNORE INTO candles VALUES(?,?,?,?,?,?,?)", valid)
+            seen = {}
+            for row in valid:
+                key = row[:2]
+                old = seen.get(key)
+                if old is None:
+                    old = self.store.conn.execute(
+                        "SELECT o,h,l,c,v FROM candles WHERE symbol=? AND t=?", key).fetchone()
+                values = row[2:]
+                if old is not None and tuple(map(Decimal, old)) != tuple(map(Decimal, values)):
+                    conflicts.append(row[1])
+                seen[key] = values
+            if conflicts:
+                self.store.event("CANDLE_CONTENT_CONFLICT", {"symbol": symbol,
+                    "open_times_ms": sorted(set(conflicts))[:200], "action": "retained_original"}, server_ms)
+            else:
+                self.store.conn.executemany("INSERT OR IGNORE INTO candles VALUES(?,?,?,?,?,?,?)", valid)
+        if conflicts:
+            raise MarketError("已完成K线内容冲突；保留原缓存并阻断本次更新")
         return len(valid)
 
     def rows(self, symbol: str, start_ms: int = 0, end_ms: int = 2**63 - 1) -> list[list]:

@@ -51,6 +51,36 @@ def client(runtime, monkeypatch):
 AUTH = {"X-Dashboard-Token": "local-control"}
 
 
+class FakeSupervisor(FakeRuntime):
+    def configure_connection(self, mode, symbols, api_key, api_secret, passphrase):
+        self.calls.append(("configure", mode, symbols))
+        self.private_values = (api_key, api_secret, passphrase)
+
+    def start(self):
+        self.calls.append(("start",))
+
+    def stop_engine(self):
+        self.calls.append(("stop_engine",))
+        return {"private_value": "must-not-echo-supervisor-return"}
+
+    def resume(self):
+        self.calls.append(("resume",))
+
+    def configure_notifications(self, **body):
+        self.calls.append(("notifications", body["enabled"], body["event_types"]))
+        self.notification_private = (body["url"], body["secret"])
+
+    def test_notification(self):
+        self.calls.append(("test_notification",))
+
+
+@pytest.fixture
+def managed(monkeypatch):
+    monkeypatch.setenv("BITGET_DASHBOARD_TOKEN", "local-control")
+    supervisor = FakeSupervisor()
+    return supervisor, TestClient(create_app(supervisor), base_url="http://127.0.0.1:8787")
+
+
 def test_status_and_html_do_not_expose_secrets(client):
     status = client.get("/api/status")
     assert status.status_code == 200
@@ -71,6 +101,159 @@ def test_mutations_require_auth(client, runtime, path, body):
     assert client.post(path, json=body).status_code == 401
     assert client.post(path, json=body, headers={"X-Dashboard-Token": "wrong"}).status_code == 401
     assert runtime.calls == []
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/api/connection",
+        "/api/start",
+        "/api/stop",
+        "/api/resume",
+        "/api/notifications",
+        "/api/notifications/test",
+    ],
+)
+def test_management_routes_require_auth_and_same_origin(managed, path):
+    supervisor, client = managed
+    body = (
+        {"mode": "paper"}
+        if path.endswith("connection")
+        else {"enabled": False}
+        if path.endswith("notifications")
+        else None
+    )
+    assert client.post(path, json=body).status_code == 401
+    assert client.post(path, json=body, headers={**AUTH, "Origin": "https://evil.example"}).status_code == 403
+    assert supervisor.calls == []
+
+
+def test_connection_secrets_only_reach_backend_memory(managed):
+    supervisor, client = managed
+    body = {
+        "mode": "demo",
+        "symbols": ["BTCUSDT", "ETHUSDT"],
+        "api_key": "key-private-sentinel",
+        "api_secret": "secret-private-sentinel",
+        "passphrase": "pass-private-sentinel",
+    }
+    response = client.post("/api/connection", json=body, headers=AUTH)
+    assert response.status_code == 200
+    assert supervisor.calls == [("configure", "demo", ["BTCUSDT", "ETHUSDT"])]
+    assert supervisor.private_values == tuple(
+        body[field] for field in ("api_key", "api_secret", "passphrase")
+    )
+    for value in supervisor.private_values:
+        assert value not in response.text
+        assert value not in client.get("/api/status").text
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"mode": "unexpected-secret-sentinel", "api_secret": "validation-secret-sentinel"},
+        {"mode": "live", "api_secret": {"nested": "validation-secret-sentinel"}},
+        {"mode": "live", "symbols": ["validation-secret-sentinel"], "passphrase": "hidden"},
+        {"mode": "paper", "unexpected": "validation-secret-sentinel"},
+    ],
+)
+def test_invalid_connection_never_echoes_credentials_or_validation_input(managed, body):
+    supervisor, client = managed
+    response = client.post("/api/connection", json=body, headers=AUTH)
+    assert response.status_code == 422
+    assert response.json() == {"detail": "请求格式无效，请检查模式、合约和表单字段"}
+    assert "sentinel" not in response.text and "input" not in response.text and "ctx" not in response.text
+    assert supervisor.calls == []
+
+
+def test_management_lifecycle_and_safe_draining_acceptance(managed):
+    supervisor, client = managed
+    for path in ("start", "stop", "resume"):
+        response = client.post("/api/" + path, headers=AUTH)
+        assert response.status_code == 200
+        assert "must-not-echo" not in response.text
+    assert supervisor.calls == [("start",), ("stop_engine",), ("resume",)]
+
+
+def test_supervisor_exception_never_echoes_untrusted_secret(managed):
+    supervisor, client = managed
+
+    def fail():
+        raise RuntimeError("untrusted-api-secret-must-remain-private")
+
+    supervisor.start = fail
+    response = client.post("/api/start", headers=AUTH)
+    assert response.status_code == 409
+    assert "untrusted-api-secret" not in response.text
+
+
+def test_management_page_has_permanent_status_and_no_credential_storage(client):
+    html = client.get("/").text
+    assert "position:sticky" in html
+    for text in ("已保存 · 新信号策略", "自检 · 通过 / 失败", "现有仓位所属策略", "安全停止（等待退出）"):
+        assert text in html
+    assert "history.replaceState" in html
+    assert "localStorage" not in html and "sessionStorage" not in html and "document.cookie" not in html
+    assert 'id="api-key" type="password"' in html
+    assert 'id="api-secret" type="password"' in html
+    assert 'id="api-passphrase" type="password"' in html
+    assert "clearCredentials();action('/api/connection',body)" in html
+
+
+def test_notification_config_does_not_send_test_or_echo_secrets(managed):
+    supervisor, client = managed
+    url = "https://oapi.dingtalk.com/robot/send?access_token=private-ding-sentinel"
+    body = {
+        "enabled": True,
+        "url": url,
+        "secret": "private-signature-sentinel",
+        "event_types": ["orders", "alerts"],
+    }
+    response = client.post("/api/notifications", json=body, headers=AUTH)
+    assert response.status_code == 200
+    assert supervisor.calls == [("notifications", True, ["orders", "alerts"])]
+    assert supervisor.notification_private == (url, body["secret"])
+    assert "sentinel" not in response.text
+    assert client.post("/api/notifications/test", headers=AUTH).status_code == 200
+    assert supervisor.calls[-1] == ("test_notification",)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://oapi.dingtalk.com/robot/send?access_token=private-sentinel",
+        "https://evil.example/robot/send?access_token=private-sentinel",
+        "https://oapi.dingtalk.com.evil.example/robot/send?access_token=private-sentinel",
+        "https://oapi.dingtalk.com/other?access_token=private-sentinel",
+        "https://oapi.dingtalk.com/robot/send",
+        "https://oapi.dingtalk.com:444/robot/send?access_token=private-sentinel",
+    ],
+)
+def test_notification_destination_validation_does_not_echo_url(managed, url):
+    supervisor, client = managed
+    response = client.post(
+        "/api/notifications", headers=AUTH, json={"enabled": True, "url": url, "secret": "private-signature"}
+    )
+    assert response.status_code == 422
+    assert "private" not in response.text and "input" not in response.text
+    assert supervisor.calls == []
+
+
+def test_notification_fields_mask_and_redact_from_state(client, runtime):
+    original = runtime.snapshot
+    runtime.snapshot = lambda: {
+        **original(),
+        "notifications": {
+            "enabled": True,
+            "url": "private-url-sentinel",
+            "secret": "private-secret-sentinel",
+        },
+    }
+    assert "sentinel" not in client.get("/api/status").text
+    html = client.get("/").text
+    assert 'id="notification-url" type="password"' in html
+    assert 'id="notification-secret" type="password"' in html
+    assert "clearNotificationCredentials();notificationAction('/api/notifications',body)" in html
 
 
 def test_missing_token_disables_mutations(client, runtime, monkeypatch):

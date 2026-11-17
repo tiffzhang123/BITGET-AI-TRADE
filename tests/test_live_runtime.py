@@ -5,6 +5,7 @@ import hmac
 import json
 from collections import deque
 from decimal import Decimal as D
+from decimal import InvalidOperation
 
 import pytest
 
@@ -453,3 +454,245 @@ def test_websocket_subscription_frames_stay_under_4096_bytes():
     assert len(socket.frames) > 1
     assert all(len(frame.encode()) < 4096 for frame in socket.frames)
     assert sum(len(json.loads(frame)["args"]) for frame in socket.frames) == 885
+
+
+def test_diagnostics_never_infers_private_pass_from_readiness_flags(env):
+    runtime, _, _clock, _ = env
+    checks = runtime.diagnostics()["checks"]
+    assert checks["credentials"]["state"] == "passed"
+    for key in ("authentication", "classic_account", "account_balance", "positions", "working_orders",
+                "fills", "native_plans", "local_diff", "protection_coverage"):
+        assert checks[key] == {"state": "pending", "reason": "等待实际探测", "checked_at_ms": None}
+    assert runtime.diagnostics()["last_sync_ms"] is None
+
+
+def test_diagnostics_real_audit_and_expiration_have_individual_timestamps(env):
+    runtime, _, clock, _ = env
+    result = runtime.stop_safety()
+    assert result == {"safe": True, "blockers": []}
+    diagnostics = runtime.diagnostics()
+    for key in ("authentication", "positions", "working_orders", "fills", "native_plans", "local_diff", "protection_coverage"):
+        assert diagnostics["checks"][key]["state"] == "passed"
+        assert diagnostics["checks"][key]["checked_at_ms"] == clock()
+    assert diagnostics["last_sync_ms"] == clock()
+    clock.now += 15_001
+    expired = runtime.diagnostics()
+    assert expired["checks"]["positions"]["state"] == "pending"
+    assert expired["checks"]["positions"]["checked_at_ms"] == diagnostics["last_sync_ms"]
+
+
+def test_safe_stop_blocked_position_does_not_flatten_or_close_websocket(env):
+    runtime, exchange, clock, _store = env
+    runtime.submit_signal(signal(clock))
+    stop_ids = {k for k, value in exchange.venue.stops.items() if value.active}
+    with pytest.raises(ExecutionBlocked, match="positions"):
+        runtime.safe_stop()
+    assert not runtime._stop.is_set()
+    assert not runtime.halted
+    assert exchange.venue.positions["SOLUSDT"] > 0
+    assert stop_ids == {k for k, value in exchange.venue.stops.items() if value.active}
+    assert runtime.diagnostics()["checks"]["protection_coverage"]["state"] == "passed"
+
+
+def test_stop_check_does_not_cancel_an_expired_working_order(env):
+    runtime, exchange, clock, store = env
+    exchange.venue.set_price("SOLUSDT", D(101))
+    runtime.submit_signal(signal(clock))
+    oid = next(iter(runtime.pending))
+    # A real REST read returns a working order without executing its deadline.
+    from bitget_ai_trade.execution import OrderSnapshot
+    snapshot = OrderSnapshot(oid, "real-1", "NEW", D(0), ())
+    exchange.venue.orders[oid] = snapshot
+    store.update_intent(oid, "NEW", order_id="real-1", filled_quantity="0")
+    exchange.query_order = lambda *_: snapshot
+    exchange.open_orders = lambda: [{"clientOid": oid, "orderId": "real-1", "symbol": "SOLUSDT"}]
+    clock.now += 6 * 300_000
+    before = list(runtime.pending)
+    assert not runtime.stop_safety()["safe"]
+    assert runtime.pending and list(runtime.pending) == before
+    assert store.get_intent(oid)["status"] == "NEW"
+    assert exchange.venue.orders[oid].status == "NEW"
+    assert not runtime._stop.is_set()
+
+
+def test_unknown_exit_and_unowned_native_plan_block_empty_stop(env):
+    runtime, exchange, _, store = env
+    store.set_state("exit:uncertain", {"status": "UNKNOWN", "symbol": "SOLUSDT", "quantity": "1"})
+    result = runtime.stop_safety()
+    assert result["safe"] is False
+    assert "unknown_outcomes" in result["blockers"]
+    assert runtime.diagnostics()["checks"]["unknown_outcomes"]["state"] == "failed"
+    assert not runtime._stop.is_set()
+    store.set_state("exit:uncertain", {"status": "FILLED", "symbol": "SOLUSDT", "quantity": "1"})
+    exchange.external_stops = [{"orderId": "not-ours", "symbol": "SOLUSDT"}]
+    result = runtime.stop_safety()
+    assert not result["safe"] and "native_plans" in result["blockers"]
+    assert exchange.external_stops
+
+
+def test_failed_private_rest_probe_cannot_authorize_safe_stop(env, monkeypatch):
+    runtime, exchange, _, _ = env
+    runtime.stop_safety()
+    def unavailable():
+        raise UnknownOutcome("secret must never appear in diagnostics")
+    monkeypatch.setattr(exchange, "positions", unavailable)
+    with pytest.raises(ExecutionBlocked, match="unreconciled"):
+        runtime.safe_stop()
+    diagnostics = runtime.diagnostics()
+    assert diagnostics["checks"]["positions"]["state"] == "failed"
+    assert "secret" not in json.dumps(diagnostics)
+    assert not runtime._stop.is_set()
+
+
+def test_safe_stop_flat_requires_two_real_reads_and_sets_gate_under_lock(env, monkeypatch):
+    runtime, exchange, _, _ = env
+    calls = []
+    monkeypatch.setattr(exchange, "positions", lambda: calls.append("positions") or [])
+    assert runtime.safe_stop() == {"safe": True, "blockers": []}
+    assert calls == ["positions", "positions"]
+    assert runtime._stop.is_set() and runtime.halted and runtime._user_halted
+
+
+def test_pause_consumes_crossed_add_threshold_without_new_fill(env):
+    runtime, exchange, clock, _ = env
+    runtime.submit_signal(signal(clock))
+    runtime.halt()
+    tick(runtime, exchange, clock, "106")
+    assert runtime.positions["SOLUSDT"].add_attempted
+    runtime.halted = False
+    tick(runtime, exchange, clock, "107")
+    assert exchange.place_count == 1
+
+
+def test_start_paused_sets_gate_before_starting_worker(env, monkeypatch):
+    runtime, _, _, _ = env
+    observed = []
+    class Thread:
+        def __init__(self, **kwargs):
+            pass
+        def start(self):
+            observed.append((runtime.halted, runtime._user_halted))
+        def is_alive(self):
+            return False
+    monkeypatch.setattr("bitget_ai_trade.live_runtime.threading.Thread", Thread)
+    runtime.start(paused=True)
+    assert observed == [(True, True)]
+
+
+def test_stop_audit_checks_fill_identity_without_persisting_forged_fill(env, monkeypatch):
+    from dataclasses import replace
+    runtime, exchange, clock, store = env
+    runtime.submit_signal(signal(clock))
+    oid = store.intents()[0]["client_oid"]
+    snapshot = exchange.query_order(oid, "SOLUSDT")
+    forged = replace(snapshot, fills=(replace(snapshot.fills[0], order_id="different-order"),))
+    monkeypatch.setattr(exchange, "query_order", lambda *_: forged)
+    count = store.conn.execute("SELECT COUNT(*) FROM fills").fetchone()[0]
+    safety = runtime.stop_safety()
+    assert not safety["safe"] and "fills" in safety["blockers"]
+    assert runtime.diagnostics()["checks"]["fills"]["state"] == "failed"
+    assert store.conn.execute("SELECT COUNT(*) FROM fills").fetchone()[0] == count
+    assert not runtime._stop.is_set()
+
+
+def test_stop_audit_checks_current_stop_coverage_without_repair_mutations(env):
+    runtime, exchange, clock, store = env
+    runtime.submit_signal(signal(clock))
+    # Local strategy progressed, but native amendment has not been confirmed.
+    runtime.positions["SOLUSDT"].stop = D(".021")
+    raw = store.intents()[0]
+    before = exchange.query_stop(raw["stop_id"], "SOLUSDT")
+    safety = runtime.stop_safety()
+    assert not safety["safe"] and "protection_coverage" in safety["blockers"]
+    assert runtime.diagnostics()["checks"]["protection_coverage"]["state"] == "failed"
+    assert exchange.query_stop(raw["stop_id"], "SOLUSDT") == before
+    assert exchange.venue.positions["SOLUSDT"] > 0
+
+
+def test_reconcile_failure_invalidates_previous_diagnostic_green(env, monkeypatch):
+    runtime, exchange, _, _ = env
+    runtime.reconcile()
+    assert runtime.diagnostics()["checks"]["local_diff"]["state"] == "passed"
+    monkeypatch.setattr(exchange, "positions", lambda: [{"total": "not-a-number"}])
+    with pytest.raises(InvalidOperation):
+        runtime.reconcile()
+    diagnostics = runtime.diagnostics()
+    assert diagnostics["checks"]["local_diff"]["state"] == "failed"
+    assert diagnostics["checks"]["positions"]["state"] != "passed"
+
+
+def test_equal_millisecond_ticks_preserve_new_high_and_coalesce_native_updates(env):
+    runtime, exchange, clock, store = env
+    runtime.submit_signal(signal(clock))
+    runtime.on_tick("SOLUSDT", D("104"), clock())
+    oid = runtime.position_intents["SOLUSDT"][0]
+    first = store.get_intent(oid)
+    assert first["confirmed_stop_price"] == "102.80"
+    runtime.on_tick("SOLUSDT", D("104.2"), clock())
+    pending = store.get_intent(oid)
+    assert runtime.positions["SOLUSDT"].best == D(".042")
+    assert D(pending["target_stop_price"]) > D(pending["confirmed_stop_price"])
+    assert pending["stop_confirmed_version"] < pending["stop_target_version"]
+    assert "SOLUSDT" in runtime._native_dirty
+    clock.now += 1000
+    runtime._sync_native_stops(runtime.positions["SOLUSDT"])
+    confirmed = store.get_intent(oid)
+    assert confirmed["confirmed_stop_price"] == confirmed["target_stop_price"]
+    assert confirmed["stop_confirmed_version"] == confirmed["stop_target_version"]
+
+
+def test_received_high_survives_processing_delay_without_stale_add(env):
+    runtime, exchange, clock, _ = env
+    runtime.submit_signal(signal(clock))
+    exchange_ms = clock()
+    clock.now += 4000
+    runtime.on_tick("SOLUSDT", D("108"), exchange_ms, received_ms=exchange_ms+1)
+    assert runtime.positions["SOLUSDT"].best == D(".08")
+    assert len(runtime.positions["SOLUSDT"].layers) == 1
+    assert not runtime._rest_reconciled
+    metrics = runtime.snapshot()["feed"]["tick_metrics"]
+    assert metrics["processing_lag_ms"] == 3999 and metrics["receive_lag_ms"] == 1
+
+
+def test_late_native_ack_cannot_confirm_newer_target_version(env, monkeypatch):
+    runtime, exchange, clock, store = env
+    runtime.submit_signal(signal(clock))
+    oid = runtime.position_intents["SOLUSDT"][0]
+    original = exchange.amend_stop
+
+    def late_ack(*args):
+        result = original(*args)
+        raw = store.get_intent(oid)
+        store.update_intent(oid, raw["status"], stop_target_version=raw["stop_target_version"]+1)
+        return result
+
+    monkeypatch.setattr(exchange, "amend_stop", late_ack)
+    with pytest.raises(ExecutionBlocked, match="readback failed"):
+        tick(runtime, exchange, clock, "104")
+    raw = store.get_intent(oid)
+    assert raw.get("stop_confirmed_version", 0) < raw["stop_target_version"]
+    assert store.get_state("execution_halt")
+
+
+def test_stop_identity_cannot_move_to_another_lifecycle(env):
+    runtime, exchange, clock, store = env
+    runtime.submit_signal(signal(clock))
+    oid = runtime.position_intents["SOLUSDT"][0]
+    raw = store.get_intent(oid)
+    identity = {**raw["protection_identity"], "lifecycle_ms": raw["protection_identity"]["lifecycle_ms"]-1}
+    store.update_intent(oid, raw["status"], protection_identity=identity)
+    with pytest.raises(ExecutionBlocked, match="readback failed"):
+        tick(runtime, exchange, clock, "104")
+    assert store.get_state("execution_halt")
+
+
+def test_reconcile_request_uses_existing_writer_event_and_gap_is_explicit(env):
+    runtime, _, clock, _ = env
+    runtime.request_reconcile()
+    assert runtime._dirty.is_set()
+    runtime._stream_health(False, False)
+    runtime._stream_health(False, True)
+    status = runtime.snapshot()["feed"]
+    assert status["tick_path_complete"] is False
+    assert status["heartbeat_ms"] == clock()
+    assert status["tick_queue_depth"] == 0

@@ -9,13 +9,15 @@ import json
 import os
 import secrets
 from pathlib import Path
-from typing import Any
-from urllib.parse import urlsplit
+from typing import Annotated, Any, Literal
+from urllib.parse import parse_qs, urlsplit
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.encoders import jsonable_encoder
-from fastapi.responses import HTMLResponse, StreamingResponse
-from pydantic import BaseModel, ConfigDict
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, model_validator
+from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 STRATEGIES = ("V004精选", "V005")
@@ -40,6 +42,7 @@ def _sanitize(value: Any) -> Any:
         return {
             str(key): _sanitize(item)
             for key, item in value.items()
+            if str(key).lower().replace("_", "").replace("-", "") not in {"url", "webhook", "webhookurl"}
             if not any(part in str(key).lower().replace("_", "").replace("-", "") for part in _SECRET_KEYS)
         }
     if isinstance(value, (tuple, list)):
@@ -56,6 +59,59 @@ class StrategyRequest(BaseModel):
     strategy: str
 
 
+class ConnectionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    mode: Literal["paper", "demo", "live"]
+    symbols: list[Annotated[str, Field(pattern=r"^[A-Z0-9]{2,40}USDT$")]] = Field(
+        default_factory=list, max_length=1000
+    )
+    api_key: SecretStr = Field(default=SecretStr(""), max_length=512, repr=False)
+    api_secret: SecretStr = Field(default=SecretStr(""), max_length=512, repr=False)
+    passphrase: SecretStr = Field(default=SecretStr(""), max_length=512, repr=False)
+
+
+class NotificationRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    enabled: bool = Field(strict=True)
+    url: SecretStr = Field(default=SecretStr(""), max_length=2048, repr=False)
+    secret: SecretStr = Field(default=SecretStr(""), max_length=512, repr=False)
+    event_types: list[Literal["orders", "positions", "selfcheck", "disconnect", "alerts"]] = Field(
+        default_factory=lambda: ["orders", "positions", "selfcheck", "disconnect", "alerts"], max_length=5
+    )
+
+    @model_validator(mode="after")
+    def allowed_destination(self):
+        url = self.url.get_secret_value()
+        if not url and not self.enabled:
+            return self
+        try:
+            parsed = urlsplit(url)
+            valid = (
+                parsed.scheme == "https"
+                and parsed.hostname == "oapi.dingtalk.com"
+                and parsed.port in (None, 443)
+                and parsed.path == "/robot/send"
+                and not parsed.username
+                and not parsed.password
+                and not parsed.fragment
+                and bool(parse_qs(parsed.query).get("access_token", [""])[0].strip())
+            )
+        except ValueError:
+            valid = False
+        if not valid:
+            raise ValueError("钉钉地址必须为带 token 的官方 HTTPS 机器人地址")
+        return self
+
+
+class AIRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    enabled: bool = Field(strict=True)
+    base_url: SecretStr = Field(default=SecretStr(""), max_length=2048, repr=False)
+    model: str = Field(default="", max_length=128)
+    api_key: SecretStr = Field(default=SecretStr(""), max_length=512, repr=False)
+    mode: Literal["read_only", "bounded_control"] = "read_only"
+
+
 def create_app(runtime: Any = None) -> FastAPI:
     """Build a loopback UI; callers should bind uvicorn to DEFAULT_HOST.
 
@@ -67,6 +123,16 @@ def create_app(runtime: Any = None) -> FastAPI:
     app.add_middleware(
         TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "::1"], www_redirect=False
     )
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid_request(_request: Request, _exc: RequestValidationError):
+        # FastAPI's default 422 includes input/ctx, which can echo submitted credentials.
+        return JSONResponse(status_code=422, content={"detail": "请求格式无效，请检查模式、合约和表单字段"})
+
+    async def invoke(method, *args, **kwargs):
+        if inspect.iscoroutinefunction(method):
+            return await method(*args, **kwargs)
+        return await _resolve(await run_in_threadpool(method, *args, **kwargs))
 
     @app.middleware("http")
     async def security_headers(request: Request, call_next):
@@ -93,9 +159,29 @@ def create_app(runtime: Any = None) -> FastAPI:
                 "feed": {"status": "disconnected"},
                 "equity_curve": [],
                 "maturity": {"adapter": "未连接", "nautilus": "未连接"},
+                "supervisor": {
+                    "phase": "unconfigured",
+                    "running": False,
+                    "selected_strategy": None,
+                    "selected_mode": "paper",
+                    "last_sync_ms": None,
+                    "sync_age_ms": None,
+                    "failed_checks": [],
+                    "checks": [],
+                    "api_configured": False,
+                    "key_hint": None,
+                    "last_transition_ms": None,
+                },
+                "controls": {
+                    "can_start": False,
+                    "can_stop": False,
+                    "can_pause": False,
+                    "can_resume": False,
+                    "stop_blockers": [],
+                },
             }
         try:
-            result = await _resolve(runtime.snapshot())
+            result = await invoke(runtime.snapshot)
             if not isinstance(result, dict):
                 raise TypeError("Invalid runtime snapshot")
             clean = _sanitize(jsonable_encoder(result))
@@ -181,22 +267,93 @@ def create_app(runtime: Any = None) -> FastAPI:
             stream(), media_type="text/event-stream", headers={"X-Accel-Buffering": "no"}
         )
 
-    @app.post("/api/strategy")
+    @app.post("/api/connection", dependencies=[Depends(authorize)])
+    async def configure_connection(body: ConnectionRequest):
+        configure = getattr(runtime, "configure_connection", None)
+        if not callable(configure):
+            raise HTTPException(409, "当前实例不支持连接管理，请使用管理服务启动页面")
+        try:
+            await invoke(
+                configure,
+                mode=body.mode,
+                symbols=body.symbols or ["all"],
+                api_key=body.api_key.get_secret_value(),
+                api_secret=body.api_secret.get_secret_value(),
+                passphrase=body.passphrase.get_secret_value(),
+            )
+        except (ValueError, RuntimeError):
+            raise HTTPException(409, "连接配置未应用，请查看自检结果并确认引擎已安全停止") from None
+        return {"ok": True, "action": "connection"}
+
+    async def lifecycle(method_name: str, message: str):
+        method = getattr(runtime, method_name, None)
+        if not callable(method):
+            raise HTTPException(409, "当前实例不支持此管理操作")
+        try:
+            await invoke(method)
+        except (ValueError, RuntimeError):
+            raise HTTPException(409, message) from None
+        return {"ok": True, "action": method_name}
+
+    @app.post("/api/start", dependencies=[Depends(authorize)])
+    async def start():
+        return await lifecycle("start", "无法开始运行，请检查连接配置与自检失败项")
+
+    @app.post("/api/stop", dependencies=[Depends(authorize)])
+    async def stop():
+        return await lifecycle("stop_engine", "当前无法安全停止，请查看停止阻断原因")
+
+    @app.post("/api/resume", dependencies=[Depends(authorize)])
+    async def resume():
+        return await lifecycle("resume", "当前无法恢复，请检查自检结果、同步状态与连接")
+
+    @app.post("/api/notifications", dependencies=[Depends(authorize)])
+    async def configure_notifications(body: NotificationRequest):
+        configure = getattr(runtime, "configure_notifications", None)
+        if not callable(configure):
+            raise HTTPException(409, "当前实例不支持通知配置")
+        try:
+            await invoke(
+                configure,
+                enabled=body.enabled,
+                url=body.url.get_secret_value(),
+                secret=body.secret.get_secret_value(),
+                event_types=body.event_types,
+            )
+        except (ValueError, RuntimeError):
+            raise HTTPException(409, "通知配置未应用，请检查官方机器人地址与签名配置") from None
+        return {"ok": True, "action": "notifications"}
+
+    @app.post("/api/notifications/test", dependencies=[Depends(authorize)])
+    async def test_notifications():
+        return await lifecycle("test_notification", "测试通知未发送，请检查通知状态；交易运行不受影响")
+
+    @app.post("/api/monitoring", dependencies=[Depends(authorize)])
+    async def configure_monitoring(body: AIRequest):
+        configure = getattr(runtime, "configure_ai", None)
+        if not callable(configure):
+            raise HTTPException(409, "当前实例不支持AI监测配置")
+        try:
+            await invoke(configure, enabled=body.enabled, base_url=body.base_url.get_secret_value(),
+                         model=body.model, api_key=body.api_key.get_secret_value(), mode=body.mode)
+        except (ValueError, RuntimeError):
+            raise HTTPException(409, "AI配置未应用，请检查供应商地址、模型与凭证") from None
+        return {"ok": True, "action": "monitoring"}
+
+    @app.post("/api/strategy", dependencies=[Depends(authorize)])
     async def switch_strategy(body: StrategyRequest, request: Request):
-        authorize(request)
         if body.strategy not in STRATEGIES:
             raise HTTPException(422, "策略仅支持 V004精选 或 V005")
         try:
-            await _resolve(runtime.switch_strategy(body.strategy))
+            await invoke(runtime.switch_strategy, body.strategy)
         except (ValueError, RuntimeError):
             raise HTTPException(409, "当前状态不允许切换策略") from None
         return {"ok": True, "strategy": body.strategy, "applies_to": "new_signals_only"}
 
-    @app.post("/api/halt")
+    @app.post("/api/halt", dependencies=[Depends(authorize)])
     async def halt(request: Request):
-        authorize(request)
         try:
-            await _resolve(runtime.halt())
+            await invoke(runtime.halt)
         except (ValueError, RuntimeError):
             raise HTTPException(409, "暂停操作未完成，请检查本机运行日志") from None
         return {"ok": True, "halted": True}
