@@ -35,7 +35,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="bitget-trade", description="Bitget经典USDT永续策略本地工作台")
     sub = parser.add_subparsers(dest="command", required=True)
     run = sub.add_parser("run", help="自动历史初始化、行情扫描与本地中文界面")
-    run.add_argument("--mode", choices=("paper", "demo", "live"), default=None)
+    run.add_argument("--mode", choices=("paper", "demo", "live"), default=None, help=argparse.SUPPRESS)
     run.add_argument("--enable-live", action="store_true", help="显式启用真实资金环境（仍须所有健康检查）")
     run.add_argument("--acceptance-evidence", type=Path, help="live验收JSON文件，详见docs/实盘验收.md")
     run.add_argument("--strategy", choices=("V004精选", "V005"), default=None)
@@ -43,7 +43,7 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--db", type=Path)
     run.add_argument("--host", choices=("127.0.0.1", "localhost", "::1", "0.0.0.0"), default="127.0.0.1")
     run.add_argument("--port", type=int, default=8000)
-    run.add_argument("--initial-wallet", type=D, default=D("10000"), help="仅paper首次开户使用，重启不会重置")
+    run.add_argument("--initial-wallet", type=D, default=D("10000"), help=argparse.SUPPRESS)
     run.add_argument("--auto-start", action="store_true", help="明确启动交易引擎；默认只打开待配置工作台")
     run.add_argument("--open-browser", action="store_true", help="服务就绪后打开本机浏览器并在当前页面内存配对")
     boot = sub.add_parser("bootstrap", help="从Bitget官方源下载100天连续完成K线，可断点续传")
@@ -119,7 +119,7 @@ def run_command(args) -> int:
             display_host = "127.0.0.1" if args.host in {"0.0.0.0", "localhost"} else args.host
             address = f"http://{'[' + display_host + ']' if ':' in display_host else display_host}:{args.port}"
             print(f"本机工作台 {address}，设置数据库 {db}。")
-            print("在页面配置 API、模式与策略后点击启动；控制口令不会打印或写入磁盘。")
+            print("在页面配置实盘 API 与策略后点击启动；控制口令不会打印或写入磁盘。")
             print("使用页面安全停止；Ctrl+C 会请求排空，仓位和未知订单清零后才退出，排空期间页面保持可用。")
             _serve_workbench(create_app(supervisor), supervisor, args, address, token)
         finally:

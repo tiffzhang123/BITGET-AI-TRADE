@@ -8,8 +8,8 @@ cd "$project_root"
 run_options=()
 if (( $# > 0 )) && [[ "$1" != --* ]]; then
     case "$1" in
-        paper|demo|live) run_options+=(--mode "$1"); shift ;;
-        *) echo "First positional argument must be paper, demo or live; or use CLI options." >&2; exit 2 ;;
+        live) run_options+=(--mode "$1"); shift ;;
+        *) echo "Only live is supported by the startup script; or use CLI options." >&2; exit 2 ;;
     esac
     if (( $# > 0 )) && [[ "$1" != --* ]]; then
         run_options+=(--symbols "$1")

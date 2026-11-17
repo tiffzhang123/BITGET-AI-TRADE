@@ -82,12 +82,12 @@ class Supervisor:
         self.enable_live = enable_live
         self.acceptance_evidence = acceptance_evidence
         saved = store.get_state("ui.connection", {})
-        saved_mode = saved.get("mode", "demo")
+        saved_mode = saved.get("mode", "live")
         lifecycle = store.get_state("ui.lifecycle", {})
         draining = lifecycle.get("drain_requested", lifecycle.get("phase") == "draining")
         # Keep an unfinished legacy drain in its original environment.
-        if saved_mode == "paper" and not draining:
-            saved_mode = "demo"
+        if saved_mode in {"paper", "demo"} and not draining:
+            saved_mode = "live"
         self.mode = mode or saved_mode
         self.selected_strategy = strategy or store.get_state("ui.selected_strategy", "V005")
         self.symbols = symbols or saved.get("symbols", ["all"])

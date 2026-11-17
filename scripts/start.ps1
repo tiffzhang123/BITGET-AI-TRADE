@@ -1,6 +1,6 @@
 ﻿[CmdletBinding()]
 param(
-    [ValidateSet("", "paper", "demo", "live")]
+    [ValidateSet("", "live")]
     [string]$Mode = "",
     [string]$Symbols = "",
     [string]$Db = "",

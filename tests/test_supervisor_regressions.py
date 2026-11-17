@@ -737,7 +737,7 @@ def test_idle_ui_can_close_without_erasing_persisted_draining(environment):
 
 
 @pytest.mark.parametrize("legacy_draining", [False, True])
-def test_default_demo_and_legacy_drain_environment(tmp_path, legacy_draining):
+def test_default_live_and_legacy_drain_environment(tmp_path, legacy_draining):
     from bitget_ai_trade.supervisor import Supervisor, ControlError
     store = SQLiteStore(tmp_path / "ui.db")
     if legacy_draining:
@@ -745,7 +745,7 @@ def test_default_demo_and_legacy_drain_environment(tmp_path, legacy_draining):
         store.set_state("ui.lifecycle", {"phase": "draining", "drain_requested": True})
     supervisor = Supervisor(store, auto_monitor=False)
     try:
-        assert supervisor.mode == ("paper" if legacy_draining else "demo")
+        assert supervisor.mode == ("paper" if legacy_draining else "live")
         if not legacy_draining:
             with pytest.raises(ControlError, match="凭证"):
                 supervisor.start()
