@@ -98,6 +98,14 @@ class SQLiteStore:
             return [{"id": r["id"], "ts_ms": r["ts_ms"], "kind": r["kind"],
                      "payload": json.loads(r["payload"])} for r in rows]
 
+    def events_forward(self, after_id: int, limit: int = 200) -> list[dict]:
+        """Bounded oldest-first cursor pages, so a burst cannot skip history."""
+        with self._lock:
+            rows = self.conn.execute("SELECT * FROM events WHERE id>? ORDER BY id ASC LIMIT ?",
+                (after_id, min(max(limit,1),1000))).fetchall()
+            return [{"id":r["id"],"ts_ms":r["ts_ms"],"kind":r["kind"],
+                     "payload":json.loads(r["payload"])} for r in rows]
+
     def save_intent(self, payload: dict) -> None:
         oid = payload.get("client_oid") or payload.get("clientOid")
         if not oid:

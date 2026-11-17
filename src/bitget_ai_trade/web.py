@@ -244,6 +244,20 @@ def create_app(runtime: Any = None) -> FastAPI:
     async def status():
         return await snapshot()
 
+    @app.get("/api/monitoring/observation")
+    async def read_observation(request: Request):
+        # This separate read credential cannot authorize any mutation endpoint.
+        expected = os.environ.get("BITGET_MONITOR_READ_TOKEN", "")
+        supplied = request.headers.get("x-monitor-read-token", "")
+        if not expected:
+            raise HTTPException(503, "只读监测接口未配置独立口令")
+        if not supplied or not hmac.compare_digest(supplied.encode(),expected.encode()):
+            raise HTTPException(401, "只读监测口令无效")
+        from .monitoring import observation
+        import time
+        current = await snapshot()
+        return observation(current, current.get("state_version",0),time.time_ns()//1_000_000)
+
     @app.get("/api/events")
     async def events(request: Request):
         initial = await snapshot()
@@ -339,6 +353,10 @@ def create_app(runtime: Any = None) -> FastAPI:
         except (ValueError, RuntimeError):
             raise HTTPException(409, "AI配置未应用，请检查供应商地址、模型与凭证") from None
         return {"ok": True, "action": "monitoring"}
+
+    @app.post("/api/monitoring/test", dependencies=[Depends(authorize)])
+    async def test_monitoring():
+        return await lifecycle("test_ai", "模型兼容性测试未排队，请先显式配置并启用AI观察")
 
     @app.post("/api/strategy", dependencies=[Depends(authorize)])
     async def switch_strategy(body: StrategyRequest, request: Request):

@@ -36,6 +36,8 @@ _PHASES = frozenset({"idle", "starting", "running", "paused", "draining", "stopp
 def _number(value: Any) -> int | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
+    if isinstance(value, int):
+        return value if abs(value) < 10**16 else None
     return int(value) if math.isfinite(value) and abs(value) < 10**16 else None
 
 
@@ -70,7 +72,8 @@ def evaluate(snapshot: dict, now_ms: int) -> dict:
     check("watchdog_heartbeat", "pending" if age is None else "failed" if age > 15000 else "passed",
           "heartbeat_missing" if age is None else "heartbeat_stale" if age > 15000 else "heartbeat_current")
     orders = _records(snapshot.get("orders"))
-    unknown = [row for row in orders if row.get("status") in {"UNKNOWN", "PENDING_SEND", "CREATED"}]
+    unknown = [row for row in orders if isinstance(row.get("status"), str)
+               and row["status"] in {"UNKNOWN", "PENDING_SEND", "CREATED"}]
     unknown_ages = [max(0, now_ms-stamp) for row in unknown
                     if (stamp := _number(row.get("unknown_since_ms", row.get("created_ms")))) is not None]
     explicit_age = _number(snapshot.get("unknown_age_ms"))
@@ -90,7 +93,7 @@ def evaluate(snapshot: dict, now_ms: int) -> dict:
     feed = snapshot.get("feed", {})
     feed = feed if isinstance(feed, dict) else {}
     lag = _number(feed.get("tick_age_ms"))
-    if lag is None and snapshot.get("mode") in {"demo", "live"}:
+    if lag is None and isinstance(snapshot.get("mode"), str) and snapshot["mode"] in {"demo", "live"}:
         lag = _number(feed.get("lag_ms"))
     check("watchdog_market", "pending" if lag is None else "failed" if lag > 10000 else "passed",
           "tick_age_unavailable" if lag is None else "tick_stale" if lag > 10000 else "tick_current")
@@ -110,7 +113,8 @@ def observation(snapshot: dict, state_version: int, now_ms: int) -> dict:
     if isinstance(checks, dict):
         checks = [{"id": key, **value} for key, value in checks.items() if isinstance(value, dict)]
     safe_checks = [{"id": row["id"], "state": row["state"]} for row in _records(checks)
-                   if row.get("id") in _CHECKS and row.get("state") in _STATES]
+                   if isinstance(row.get("id"), str) and row["id"] in _CHECKS
+                   and isinstance(row.get("state"), str) and row["state"] in _STATES]
     positions, orders = _records(snapshot.get("positions")), _records(snapshot.get("orders"))
     heartbeat = _heartbeat(snapshot)
     event_records = []
@@ -119,7 +123,7 @@ def observation(snapshot: dict, state_version: int, now_ms: int) -> dict:
         if type(event_id) is int and 0 < event_id < 10**16 and stamp is not None and stamp <= now_ms:
             kind = row.get("kind")
             event_records.append({"id": event_id, "ts_ms": stamp,
-                "kind": kind if kind in _EVENT_KINDS else "other"})
+                "kind": kind if isinstance(kind, str) and kind in _EVENT_KINDS else "other"})
     streams = {key: feed[key] if type(feed.get(key)) is bool else None
                for key in ("public_ws", "private_ws", "rest_reconciled")}
     readiness = snapshot.get("readiness", {})
@@ -132,7 +136,7 @@ def observation(snapshot: dict, state_version: int, now_ms: int) -> dict:
     recovery = recovery if isinstance(recovery, dict) else {}
     strategy = snapshot.get("strategy")
     return {"prompt_version": PROMPT_VERSION, "state_version": state_version, "observed_at_ms": now_ms,
-        "strategy": strategy if strategy in {"V004精选", "V005"} else "unknown",
+        "strategy": strategy if isinstance(strategy, str) and strategy in {"V004精选", "V005"} else "unknown",
         "streams": streams, "sync_age_ms": _number(supervisor.get("sync_age_ms")),
         "protection": {key: protection.get(key) if type(protection.get(key)) is bool else _number(protection.get(key))
             for key in ("confirmed", "target_count", "confirmed_count", "unprotected_count")},
@@ -141,8 +145,8 @@ def observation(snapshot: dict, state_version: int, now_ms: int) -> dict:
         "resources": {key: _number(resources.get(key)) for key in ("thread_count", "worker_count", "queue_size", "queue_capacity")},
         "recovery": {key: _number(recovery.get(key)) for key in ("attempt_count", "failure_count", "pending_count")},
         "events": event_records,
-        "mode": mode if mode in {"paper", "demo", "live"} else "unknown",
-        "phase": phase if phase in _PHASES else "unknown", "halted": snapshot.get("halted") is True,
+        "mode": mode if isinstance(mode, str) and mode in {"paper", "demo", "live"} else "unknown",
+        "phase": phase if isinstance(phase, str) and phase in _PHASES else "unknown", "halted": snapshot.get("halted") is True,
         "checks": safe_checks[:64], "position_count": len(positions), "working_order_count": len(orders),
         "unknown_order_count": sum(row.get("status") == "UNKNOWN" for row in orders),
         "heartbeat_age_ms": max(0, now_ms-heartbeat) if heartbeat is not None else None,
@@ -157,7 +161,13 @@ class AIMonitor:
     ``transport`` is an httpx transport, enabling entirely offline tests.
     """
     def __init__(self, *, on_action: Callable | None = None, clock_ms=None, transport=None,
-                 min_interval_ms: int = 60000):
+                 min_interval_ms: int = 60000, max_requests_per_session: int = 60):
+        if type(max_requests_per_session) is not int or max_requests_per_session < 0:
+            raise ValueError("AI请求预算无效")
+        self._budget = max_requests_per_session
+        self._session_requests = 0
+        self._last_queued_version = None
+        self._last_request_ms = None
         self._clock = clock_ms or (lambda: time.time_ns()//1_000_000)
         self._transport, self._on_action = transport, on_action
         self._interval_ms = max(60000, min_interval_ms)
@@ -211,7 +221,10 @@ class AIMonitor:
             self._url = base_url.rstrip("/") if enabled else ""
             self._model, self._key = (model, api_key) if enabled else ("", "")
             self._pending = None
-            self._next_call_ms = 0
+            self._last_queued_version = None
+            if enabled:
+                self._session_requests = 0
+            self._next_call_ms = self._last_request_ms+self._interval_ms if self._last_request_ms is not None else 0
             self._failures = 0
             self._last_status = "ready" if enabled else "disabled"
             self._suggestion = "observe"
@@ -226,12 +239,18 @@ class AIMonitor:
             self._latest_version = state_version
             if not self._enabled or self._closed:
                 return
+            if self._session_requests >= self._budget:
+                self._last_status = "budget_exhausted"
+                return
+            if state_version == self._last_queued_version:
+                return
             sample = observation(snapshot, state_version, self._clock())
             if self._pending is not None:
                 self._dropped += 1
                 if self._pending[0].get("compatibility_test"):
                     return
             self._pending = (sample, self._generation)
+            self._last_queued_version = state_version
             if self._worker is None or not self._worker.is_alive():
                 self._worker = threading.Thread(target=self._run, daemon=True, name="ai-observer")
                 self._worker.start()
@@ -242,6 +261,9 @@ class AIMonitor:
         with self._condition:
             if not self._enabled or self._closed:
                 raise RuntimeError("请先显式配置并启用AI监控")
+            if self._session_requests >= self._budget:
+                self._last_status = "budget_exhausted"
+                return {"accepted": False, "status": "budget_exhausted"}
             version = self._latest_version if self._latest_version is not None else 0
             sample = observation({}, version, self._clock())
             sample["compatibility_test"] = True
@@ -274,6 +296,10 @@ class AIMonitor:
         if len(set(evidence)) != len(evidence) or any(item not in known_ids for item in evidence):
             return "invalid_evidence"
         action = _ACTION_MAP[external_action]
+        if not evidence and issue != "unknown":
+            return "insufficient_evidence"
+        if issue == "unknown" and severity != "unknown":
+            return "insufficient_evidence"
         if action != "none" and (not evidence or issue in {"healthy", "unknown"}):
             return "insufficient_evidence"
         version, expiry, proposal_id = (value[key] for key in ("state_version", "expires_at_ms", "proposal_id"))
@@ -287,9 +313,11 @@ class AIMonitor:
         with self._condition:
             if generation != self._generation or not self._enabled or self._closed:
                 return "configuration_changed"
+            if version != sample["state_version"]:
+                return "stale_proposal"
             if sample.get("compatibility_test"):
                 return "compatibility_passed" if action == "none" else "invalid_probe_action"
-            if version != sample["state_version"] or version != self._latest_version:
+            if version != self._latest_version:
                 return "stale_proposal"
             if proposal_id in self._seen:
                 return "duplicate_proposal"
@@ -353,7 +381,14 @@ class AIMonitor:
             if not isinstance(content, str) or len(content) > 4096:
                 return "invalid_proposal"
             try:
-                proposal = json.loads(content)
+                def unique_object(pairs):
+                    result = {}
+                    for name, item in pairs:
+                        if name in result:
+                            raise ValueError("duplicate_json_key")
+                        result[name] = item
+                    return result
+                proposal = json.loads(content, object_pairs_hook=unique_object)
             except (ValueError, TypeError):
                 return "invalid_proposal"
             return self._proposal(proposal, sample, generation)
@@ -363,7 +398,10 @@ class AIMonitor:
             with self._condition:
                 while not self._closed:
                     delay = self._next_call_ms-self._clock()
-                    if self._enabled and self._pending is not None and delay <= 0:
+                    if self._session_requests >= self._budget and self._enabled:
+                        self._pending = None
+                        self._last_status = "budget_exhausted"
+                    if self._enabled and self._pending is not None and delay <= 0 and self._session_requests < self._budget:
                         break
                     self._condition.wait(timeout=min(max(delay/1000, .1), 1.0))
                 if self._closed:
@@ -372,7 +410,9 @@ class AIMonitor:
                 self._pending = None
                 config = (self._url, self._model, self._key)
                 self._requests += 1
-                self._next_call_ms = self._clock()+self._interval_ms
+                self._session_requests += 1
+                self._last_request_ms = self._clock()
+                self._next_call_ms = self._last_request_ms+self._interval_ms
             try:
                 status = self._request(sample, generation, config)
             except Exception:  # noqa: BLE001 -- never expose provider payload, URL, auth or exception text
@@ -380,7 +420,7 @@ class AIMonitor:
             with self._condition:
                 if generation != self._generation:
                     continue
-                self._last_status = status
+                self._last_status = "budget_exhausted" if self._session_requests >= self._budget else status
                 if status == "provider_failure":
                     self._failures += 1
                     self._next_call_ms = self._clock()+min(900000, self._interval_ms*2**min(self._failures, 4))
@@ -392,9 +432,12 @@ class AIMonitor:
         with self._condition:
             return {"configured": bool(self._key), "enabled": self._enabled, "mode": self._mode,
                 "last_status": self._last_status, "last_success_ms": self._last_success_ms,
-                "suggestion": self._suggestion, "verdict": dict(self._verdict), "prompt_version": PROMPT_VERSION,
+                "suggestion": self._suggestion, "verdict": {**self._verdict,
+                    "evidence_event_ids": list(self._verdict["evidence_event_ids"])}, "prompt_version": PROMPT_VERSION,
                 "queued": int(self._pending is not None), "capacity": 1,
                 "dropped": self._dropped, "requests": self._requests, "actions": self._actions,
+                "session_requests": self._session_requests, "budget": self._budget,
+                "remaining": max(0, self._budget-self._session_requests),
                 "consecutive_failures": self._failures,
                 "worker_count": int(self._worker is not None and self._worker.is_alive())}
 

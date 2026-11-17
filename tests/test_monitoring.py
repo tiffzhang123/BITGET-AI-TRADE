@@ -25,11 +25,15 @@ def wait_for(predicate):
 def summary(now=1000000):
     return {"mode": "demo", "halted": False, "heartbeat_ms": now, "positions": [], "orders": [],
             "supervisor": {"phase": "running", "checks": [{"id": "clock", "state": "passed", "reason": SECRET}]},
-            "events": [{"message": SECRET}], "api_key": SECRET, "feed": {"tick_age_ms": 5}}
+            "events": [{"id": 1, "ts_ms": now-100, "kind": "CONTROL_STATE_CHANGED", "message": SECRET}], "api_key": SECRET, "feed": {"tick_age_ms": 5}}
 
 
 def proposal(action="pause_entries", version=1, expiry=1030000, proposal_id="proposal_1"):
-    return {"action": action, "state_version": version, "expires_at_ms": expiry, "proposal_id": proposal_id}
+    external_action = {"pause_entries": "pause_new_exposure", "request_reconcile": "request_reconciliation",
+                       "none": "observe"}.get(action, action)
+    return {"severity": "warning", "issue": "unknown_order", "evidence_event_ids": [1],
+            "recommended_action": external_action, "reason": SECRET,
+            "state_version": version, "expires_at_ms": expiry, "proposal_id": proposal_id}
 
 
 def response(value):
@@ -77,7 +81,7 @@ def test_read_only_default_observes_without_executing_and_never_exports_provider
         monitor.observe(summary(), 1)
         wait_for(lambda: monitor.snapshot()["last_status"] == "advice_only")
         assert actions == []
-        assert monitor.snapshot()["suggestion"] == "pause_entries"
+        assert monitor.snapshot()["suggestion"] == "pause_new_exposure"
         exported = json.dumps(received)+json.dumps(monitor.snapshot())
         assert SECRET not in exported and PROVIDER_KEY not in exported
         # Each configuration returns to read-only unless explicitly requested.
@@ -220,3 +224,202 @@ def test_watchdog_handles_missing_evidence_and_paper_completed_bar_age():
     assert result["checks"]["watchdog_unknown"]["state"] == "pending"
     assert result["checks"]["watchdog_heartbeat"]["state"] == "pending"
     assert result["checks"]["watchdog_market"]["state"] == "pending"
+
+
+@pytest.mark.parametrize("change,status", [
+    ({"evidence_event_ids": [999999]}, "invalid_evidence"),
+    ({"evidence_event_ids": []}, "insufficient_evidence"),
+    ({"evidence_event_ids": [1, 1]}, "invalid_evidence"),
+    ({"issue": "healthy"}, "insufficient_evidence"),
+    ({"issue": "unknown"}, "insufficient_evidence"),
+])
+def test_only_real_snapshot_event_evidence_can_support_control(change, status):
+    actions = []
+    monitor = configured(lambda *args: actions.append(args), lambda request: response({**proposal(), **change}), "bounded_control")
+    try:
+        monitor.observe(summary(), 1)
+        wait_for(lambda: monitor.snapshot()["last_status"] == status)
+        assert actions == []
+    finally:
+        monitor.stop()
+
+
+def test_explicit_compatibility_probe_uses_versioned_prompt_and_never_executes_action():
+    received, actions = [], []
+    def handler(request):
+        data = json.loads(request.content)
+        received.append(data)
+        sample = json.loads(data["messages"][1]["content"])
+        value = proposal(action="none", version=sample["state_version"])
+        value.update(evidence_event_ids=[], issue="unknown", severity="unknown")
+        return response(value)
+    monitor = configured(lambda *args: actions.append(args), handler, "bounded_control")
+    try:
+        assert monitor.test()["accepted"]
+        wait_for(lambda: monitor.snapshot()["last_status"] == "compatibility_passed")
+        assert actions == []
+        assert "trading-observer-v1" in received[0]["messages"][0]["content"]
+        assert json.loads(received[0]["messages"][1]["content"])["compatibility_test"] is True
+    finally:
+        monitor.stop()
+
+
+def test_disabled_probe_has_no_network_and_heartbeat_can_live_inside_feed():
+    monitor = AIMonitor()
+    with pytest.raises(RuntimeError):
+        monitor.test()
+    assert monitor.snapshot()["requests"] == 0
+    monitor.stop()
+    result = evaluate({"feed": {"heartbeat_ms": 900000}}, 1000000)
+    assert result["checks"]["watchdog_heartbeat"]["state"] == "failed"
+
+
+@pytest.mark.parametrize("kind", ["redirect", "oversized", "duplicate_json"])
+def test_provider_payload_boundaries_reject_redirects_large_bodies_and_duplicate_json(kind):
+    actions = []
+    def handler(request):
+        if kind == "redirect":
+            return httpx.Response(302, headers={"location": "https://unexpected.example/steal"})
+        if kind == "oversized":
+            return httpx.Response(200, content=b"x"*70000)
+        content = json.dumps(proposal())
+        content = content[:-1]+',"recommended_action":"pause_new_exposure"}'
+        return response(content)
+    monitor = configured(lambda *args: actions.append(args), handler, "bounded_control")
+    try:
+        monitor.observe(summary(), 1)
+        expected = "invalid_proposal" if kind == "duplicate_json" else "provider_failure"
+        wait_for(lambda: monitor.snapshot()["last_status"] == expected)
+        assert actions == [] and monitor.snapshot()["requests"] == 1
+    finally:
+        monitor.stop()
+
+
+def test_control_callback_runs_without_holding_ai_condition_lock():
+    callback_finished = []
+    monitor = None
+    def callback(action, version):
+        done = threading.Event()
+        reader = threading.Thread(target=lambda: (monitor.snapshot(), done.set()))
+        reader.start()
+        assert done.wait(1), "AI callback must not hold the lock needed by Supervisor status"
+        reader.join()
+        callback_finished.append(True)
+    monitor = configured(callback, mode="bounded_control")
+    try:
+        monitor.observe(summary(), 1)
+        wait_for(lambda: monitor.snapshot()["last_status"] == "action_requested")
+        assert callback_finished == [True]
+    finally:
+        monitor.stop()
+
+
+def test_unknown_snapshot_values_do_not_leak_or_crash_allowlisted_observation():
+    sample = {"mode": [], "strategy": {}, "phase": [], "heartbeat_ms": 10**1000,
+              "checks": [{"id": [], "state": {}}],
+              "events": [{"id": 1, "ts_ms": 1, "kind": []}],
+              "orders": [{"status": []}]}
+    result = observation(sample, 1, 1000000)
+    assert result["mode"] == "unknown" and result["checks"] == []
+    assert evaluate(sample, 1000000)["checks"]["watchdog_heartbeat"]["state"] == "pending"
+
+
+def budget_monitor(budget, now, received):
+    def handler(request):
+        sample = json.loads(json.loads(request.content)["messages"][1]["content"])
+        received.append(sample)
+        value = proposal(action="none", version=sample["state_version"], expiry=sample["observed_at_ms"]+30000,
+                         proposal_id="sample_"+str(sample["state_version"]))
+        value.update(issue="unknown", severity="unknown", evidence_event_ids=[])
+        return response(value)
+    monitor = AIMonitor(clock_ms=lambda: now[0], max_requests_per_session=budget,
+                        transport=httpx.MockTransport(handler))
+    monitor.configure(enabled=True, base_url="https://ai.example/v1", model="x", api_key=PROVIDER_KEY)
+    return monitor
+
+
+def test_same_state_version_never_repeats_provider_call_when_clock_or_snapshot_ages_change():
+    now, received = [1000000], []
+    monitor = budget_monitor(2, now, received)
+    try:
+        monitor.observe(summary(), 1)
+        wait_for(lambda: monitor.snapshot()["last_status"] == "advice_only")
+        now[0] += 60000
+        for _ in range(1000):
+            monitor.observe(summary(now[0]), 1)
+        assert monitor.snapshot()["queued"] == 0
+        assert monitor.snapshot()["requests"] == 1
+        monitor.observe(summary(now[0]), 2)
+        wait_for(lambda: monitor.snapshot()["last_status"] == "budget_exhausted")
+        assert [sample["state_version"] for sample in received] == [1, 2]
+    finally:
+        monitor.stop()
+
+
+def test_latest_pending_sample_coalesces_and_global_rate_limit_survives_configuration_reset():
+    now, received = [1000000], []
+    monitor = budget_monitor(2, now, received)
+    try:
+        monitor.observe(summary(), 1)
+        wait_for(lambda: monitor.snapshot()["last_status"] == "advice_only")
+        for version in range(2, 100):
+            monitor.observe(summary(), version)
+        assert monitor.snapshot()["queued"] == 1
+        assert monitor.snapshot()["requests"] == 1
+        assert monitor._pending[0]["state_version"] == 99
+        assert monitor._latest_version == 99
+        now[0] += 60000
+        monitor.observe(summary(now[0]), 100)
+        wait_for(lambda: monitor.snapshot()["last_status"] == "budget_exhausted")
+        assert [sample["state_version"] for sample in received] == [1, 100]
+        monitor.configure(enabled=True, base_url="https://ai.example/v1", model="x", api_key=PROVIDER_KEY)
+        assert monitor.snapshot()["session_requests"] == 0
+        assert monitor.snapshot()["remaining"] == 2 and monitor.snapshot()["requests"] == 2
+        monitor.observe(summary(now[0]), 100)
+        assert monitor.snapshot()["queued"] == 1 and monitor.snapshot()["requests"] == 2
+        now[0] += 60000
+        monitor.observe(summary(now[0]), 101)
+        wait_for(lambda: monitor.snapshot()["requests"] == 3)
+        wait_for(lambda: monitor.snapshot()["last_status"] == "advice_only")
+        assert monitor.snapshot()["session_requests"] == 1
+    finally:
+        monitor.stop()
+
+
+def test_compatibility_test_counts_budget_and_cannot_bypass_exhaustion():
+    now, received = [1000000], []
+    monitor = budget_monitor(1, now, received)
+    try:
+        assert monitor.test()["accepted"]
+        wait_for(lambda: monitor.snapshot()["last_status"] == "budget_exhausted")
+        assert monitor.snapshot()["session_requests"] == 1
+        assert monitor.snapshot()["remaining"] == 0 and monitor.snapshot()["budget"] == 1
+        assert received[0]["compatibility_test"] is True
+        assert monitor.test() == {"accepted": False, "status": "budget_exhausted"}
+        now[0] += 1000000
+        for version in range(1, 100):
+            monitor.observe(summary(now[0]), version)
+        assert monitor._latest_version == 99
+        assert monitor.snapshot()["requests"] == 1 and monitor.snapshot()["queued"] == 0
+    finally:
+        monitor.stop()
+
+
+def test_zero_budget_never_starts_worker_and_failures_also_consume_budget():
+    now, received = [1000000], []
+    monitor = budget_monitor(0, now, received)
+    try:
+        monitor.observe(summary(), 1)
+        assert monitor.test()["accepted"] is False
+        assert monitor.snapshot()["requests"] == 0 and monitor.snapshot()["worker_count"] == 0
+    finally:
+        monitor.stop()
+    monitor = AIMonitor(clock_ms=lambda: now[0], max_requests_per_session=1,
+                        transport=httpx.MockTransport(lambda request: httpx.Response(429)))
+    try:
+        monitor.configure(enabled=True, base_url="https://ai.example/v1", model="x", api_key=PROVIDER_KEY)
+        monitor.observe(summary(), 1)
+        wait_for(lambda: monitor.snapshot()["last_status"] == "budget_exhausted")
+        assert monitor.snapshot()["session_requests"] == 1 and monitor.snapshot()["consecutive_failures"] == 1
+    finally:
+        monitor.stop()

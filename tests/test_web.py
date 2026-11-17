@@ -358,3 +358,19 @@ def test_sse_contains_sanitized_live_status(client, monkeypatch):
     assert event == "event: status"
     assert json.loads(data.removeprefix("data: "))["strategy"] == "V004精选"
     assert "do-not-expose" not in response.text
+
+
+def test_external_monitor_uses_separate_read_only_token(client, monkeypatch):
+    monkeypatch.setenv("BITGET_MONITOR_READ_TOKEN", "separate-observer")
+    assert client.get("/api/monitoring/observation").status_code == 401
+    response = client.get("/api/monitoring/observation", headers={"X-Monitor-Read-Token":"separate-observer"})
+    assert response.status_code == 200
+    assert response.json()["mode"] == "paper"
+    assert "separate-observer" not in response.text and "do-not-expose" not in response.text
+    assert "positions" not in response.json() and "position_count" in response.json()
+    assert client.post("/api/halt",headers={"X-Dashboard-Token":"separate-observer"}).status_code == 401
+
+
+def test_external_monitor_disabled_without_read_configuration(client, monkeypatch):
+    monkeypatch.delenv("BITGET_MONITOR_READ_TOKEN",raising=False)
+    assert client.get("/api/monitoring/observation").status_code == 503

@@ -10,6 +10,7 @@ import json
 import queue
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from collections.abc import Callable
 from dataclasses import asdict, replace
 from decimal import Decimal
@@ -184,6 +185,15 @@ class LiveRuntime:
     Injected transports support deterministic failure tests. Explicit live enable
     is required even when an exchange is injected. Credentials are never saved.
     """
+    @property
+    def halted(self) -> bool:
+        return bool(getattr(self, "_halted", False) or getattr(self, "_control_inhibit", False)
+                    or not getattr(self, "_bootstrap_complete", True))
+
+    @halted.setter
+    def halted(self, value: bool) -> None:
+        self._halted = bool(value)
+
     def __init__(self, store: SQLiteStore, *, mode: str = "demo", strategy: str = "V005",
                  symbols: list[str] | None = None, credentials: Credentials | None = None,
                  enable_live: bool = False, public: BitgetPublic | None = None,
@@ -212,7 +222,8 @@ class LiveRuntime:
         self.heartbeat_ms = self.clock_ms()
         self.tick_path_complete = True
         self.tick_metrics = {"received_ms": None, "processed_ms": None, "exchange_ms": None,
-                             "receive_lag_ms": None, "processing_lag_ms": None, "overflow_count": 0}
+                             "receive_lag_ms": None, "processing_lag_ms": None, "overflow_count": 0,
+                             "out_of_order_count": 0}
         self._diagnostic_sync_ms: int | None = None
         self._checks = {key: {"state": "pending", "reason": "等待实际探测", "checked_at_ms": None}
             for key in ("environment", "credentials", "authentication", "classic_account", "one_way_mode", "crossed_margin",
@@ -224,6 +235,11 @@ class LiveRuntime:
         self._ticks = queue.Queue(maxsize=10_000)
         self._defer_native_sync = False
         self._native_dirty: set[str] = set()
+        self._bootstrap_complete = True
+        self._bootstrap_cancel = threading.Event()
+        self._bootstrap_pool = None
+        self._bootstrap_future = None
+        self._bootstrap_symbols: list[str] = []
         self._next_stop_sync_ms: dict[str, int] = {}
         self.clock_offset_ms = None
         self.feed_status = "等待自动初始化"
@@ -238,6 +254,7 @@ class LiveRuntime:
         self.instruments, self.tiers, self.bootstrap = {}, {}, {}
         self.marks: dict[str, Decimal] = {}
         self.tick_times: dict[str, int] = {}
+        self._tick_signatures: dict[str, tuple] = {}
         self.ready_symbols: set[str] = set()
         self.alerts: list[dict] = []
         self.account: dict = {}
@@ -352,6 +369,8 @@ class LiveRuntime:
                     raise ExecutionBlocked("ticker queue overflow; exposure blocked")
 
     def _socket_start(self) -> None:
+        if self.public_ws is not None or self.private_ws is not None:
+            raise ExecutionBlocked("WebSocket managers already started")
         symbols = sorted(self.instruments)
         if len(symbols) > 1000:
             raise ExecutionBlocked("public universe exceeds 1000 channels per socket")
@@ -373,6 +392,7 @@ class LiveRuntime:
             else:
                 self.public_ws = stream
             stream.start()
+        self._streams_started_ms = self.clock_ms()
 
     def equity(self) -> Decimal:
         return D(str(self.account.get("accountEquity", "0")))
@@ -433,6 +453,13 @@ class LiveRuntime:
         self._stop_probe_ok = True
 
     def bootstrap_market(self) -> None:
+        """Authenticate and restore management before downloading other history.
+
+        One worker performs public reads/cache writes. Only the trading writer
+        applies indicators, account-mode checks, orders or protection changes.
+        """
+        self._bootstrap_complete = False
+        self._bootstrap_cancel.clear()
         self.clock_offset_ms = self.exchange.sync_clock()
         eligible = {}
         for row in self.public.contracts():
@@ -441,32 +468,80 @@ class LiveRuntime:
                 eligible[instrument.symbol] = instrument
             except MarketError:
                 continue
-        symbols = sorted(eligible) if self.requested_symbols == ["all"] else self.requested_symbols
+        requested = sorted(eligible) if self.requested_symbols == ["all"] else self.requested_symbols
+        owned_symbols = set(self.positions) | {meta["signal"]["symbol"] for meta in self.pending.values()}
+        symbols = sorted(set(requested) | owned_symbols)
         self.monitoring_count = len(symbols)
         for symbol in symbols:
             if symbol not in eligible:
+                if symbol in owned_symbols:
+                    raise ExecutionBlocked("owned position metadata unavailable; retain venue protection for review")
                 self._alert("标的未通过官方永续/加密/RWA排除检查", symbol)
                 continue
             self.instruments[symbol] = eligible[symbol]
-            rows = self.public.tiers(symbol)
-            self.tiers[symbol] = [LeverageTier(int(r["leverage"]), D(r["endUnit"]),
-                int(r["level"]), D(r["startUnit"])) for r in rows]
+            saved = self.store.get_state(f"indicator:{symbol}")
+            self.indicators[symbol] = IndicatorState.load_state(saved) if saved else IndicatorState(symbol)
+            self.bootstrap[symbol] = {"symbol": symbol, "stage": "queued", "downloaded": 0, "total": 28800}
         if not self.instruments:
             raise ExecutionBlocked("no approved perpetual instruments")
         self._metadata_ms = self.clock_ms()
-        for key in ("contracts", "precision", "tiers", "rwa_filter"):
-            self._checked(key, "passed", "官方合约精度、档位与资产分类已逐合约验证")
-        self._probe_account()
-        self.feed_status = "官方100天历史初始化中"
-        for symbol in self.instruments:
-            if self._stop.is_set():
+        for key in ("contracts", "precision", "rwa_filter"):
+            self._checked(key, "passed", "官方合约精度与资产分类已逐合约验证")
+        self._probe_account(full=False)
+        # No tick or history strategy action runs before this real REST
+        # ownership/quantity/native-protection reconciliation succeeds.
+        self._socket_start()
+        self.reconcile()
+        self.feed_status = "恢复仓位实时管理；历史由单独下载工人逐合约初始化"
+        self._bootstrap_symbols = sorted(self.instruments, key=lambda symbol: (symbol not in owned_symbols, symbol))
+        self._bootstrap_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="bitget-live-history")
+        self._advance_bootstrap()
+
+    def _download_history(self, symbol: str):
+        rows = self.public.tiers(symbol)
+        tiers = [LeverageTier(int(r["leverage"]), D(r["endUnit"]), int(r["level"]),
+            D(r["startUnit"])) for r in rows]
+        result = Bootstrapper(self.public, self.cache, self._progress,
+            cancelled=lambda: self._stop.is_set() or self._bootstrap_cancel.is_set()).run(symbol)
+        return tiers, result
+
+    def _advance_bootstrap(self) -> None:
+        """Nonblocking handover; called only by the existing trading writer."""
+        if self._bootstrap_complete or self._stop.is_set():
+            return
+        if self._bootstrap_future is not None:
+            symbol, future = self._bootstrap_future
+            if not future.done():
                 return
-            result = Bootstrapper(self.public, self.cache, self._progress).run(symbol)
-            if result.ready:
-                self.warmup(symbol, result.rows)
-            else:
-                self._alert(result.reason, symbol)
-        self._probe_account()
+            self._bootstrap_future = None
+            try:
+                tiers, result = future.result()
+                # Account mode is checked on the writer before this symbol can
+                # become eligible for entry/add. History alone grants no authority.
+                account = self.exchange.account(symbol)
+                if account.get("posMode") != "one_way_mode" or account.get("marginMode") != "crossed":
+                    raise ExecutionBlocked("symbol account mode is not one-way crossed")
+                self.tiers[symbol] = tiers
+                if result.ready:
+                    self.warmup(symbol, result.rows)
+                else:
+                    self._alert(result.reason, symbol)
+            except Exception as exc:  # noqa: BLE001 -- isolate download failures without suspending exits
+                self.tiers[symbol] = []
+                self.ready_symbols.discard(symbol)
+                self._progress({"symbol": symbol, "stage": "failed", "reason": "历史或账户检查失败："+type(exc).__name__})
+                self._alert("历史或账户检查失败；保留退出管理："+type(exc).__name__, symbol)
+        if self._bootstrap_symbols:
+            symbol = self._bootstrap_symbols.pop(0)
+            self._bootstrap_future = (symbol, self._bootstrap_pool.submit(self._download_history, symbol))
+        else:
+            self._bootstrap_complete = True
+            valid = bool(self.ready_symbols) and all(self.tiers.get(s) for s in self.ready_symbols)
+            for key in ("tiers", "one_way_mode", "crossed_margin"):
+                self._checked(key, "passed" if valid else "failed", "启用标的历史、档位与单向全仓已核验；失败合约单独隔离")
+            if self._bootstrap_pool is not None:
+                self._bootstrap_pool.shutdown(wait=False)
+                self._bootstrap_pool = None
 
     @property
     def cache(self) -> CandleCache:
@@ -694,7 +769,7 @@ class LiveRuntime:
         self._save()
 
     def _add(self, p: Position, price: Decimal, timestamp: int) -> None:
-        if self.halted:
+        if self.halted or p.symbol not in self.ready_symbols:
             p.add_attempted = True  # A crossed threshold while paused is consumed, never chased on resume.
             return
         if self.store.get_state("execution_halt") or any(
@@ -738,8 +813,7 @@ class LiveRuntime:
         with self._lock:
             if not price.is_finite() or price <= 0:
                 raise ValueError("invalid live ticker price")
-            if timestamp < self.tick_times.get(symbol, 0):
-                return  # duplicated/out-of-order pushes cannot rewind trailing state
+            out_of_order = timestamp < self.tick_times.get(symbol, 0)
             now = self.clock_ms()
             received_ms = now if received_ms is None else received_ms
             age = now + (self.clock_offset_ms or 0) - timestamp
@@ -749,13 +823,31 @@ class LiveRuntime:
             self.tick_metrics.update(exchange_ms=timestamp, received_ms=received_ms, processed_ms=now,
                 receive_lag_ms=received_ms + (self.clock_offset_ms or 0) - timestamp,
                 processing_lag_ms=max(0, now-received_ms))
+            if out_of_order:
+                self.tick_metrics["out_of_order_count"] += 1
+                p = self.positions.get(symbol)
+                # A late observed high can tighten this lifecycle's protection,
+                # but cannot rewind the current mark, trigger an add or create
+                # a historical stop fill. Prices from before entry are excluded.
+                if p is not None and timestamp >= p.fill_time_ms and p.direction_return(price) > p.best:
+                    _update(p, price)
+                    if p.next_add_price is not None and p.side * (price-p.next_add_price) >= 0:
+                        p.add_attempted = True
+                    if self._defer_native_sync:
+                        self._native_dirty.add(symbol)
+                    else:
+                        self._sync_native_stops(p)
+                    self._save()
+                return
             if self.tick_times.get(symbol) and timestamp-self.tick_times[symbol] > 10_000:
                 self.tick_path_complete = False
             fresh = age <= 3000
             if not fresh:
                 self._rest_reconciled = False
-            if timestamp == self.tick_times.get(symbol) and self.marks.get(symbol) == price:
+            signature = (timestamp, price, mark_price)
+            if self._tick_signatures.get(symbol) == signature:
                 return
+            self._tick_signatures[symbol] = signature
             self.tick_times[symbol], self.marks[symbol] = timestamp, price
             p = self.positions.get(symbol)
             if p is None:
@@ -766,8 +858,11 @@ class LiveRuntime:
             if p.symbol not in MAJORS and p.best < D(".03") and not p.rebound_active and p.direction_return(price) <= D("-.03"):
                 p.rebound_active, p.reb_best = True, D("-.03")
             _update(p, price)
-            if fresh and p.next_add_price is not None and p.side * (price - p.next_add_price) >= 0:
-                self._add(p, price, timestamp)
+            if p.next_add_price is not None and p.side * (price - p.next_add_price) >= 0:
+                if fresh:
+                    self._add(p, price, timestamp)
+                else:
+                    p.add_attempted = True
             if symbol in self.positions:
                 if self._defer_native_sync:
                     self._native_dirty.add(symbol)
@@ -818,15 +913,22 @@ class LiveRuntime:
                     or confirmation.stop_id != stop_id or confirmation.symbol != p.symbol
                     or confirmation.side != identity["side"]):
                     raise UnknownOutcome("owned native stop absent")
+                if raw.get("stop_amend_pending"):
+                    sent_price = D(raw.get("stop_sent_price", raw.get("target_stop_price", "0")))
+                    if sent_price <= 0 or p.side * (confirmation.trigger_price-sent_price) < 0:
+                        raise UnknownOutcome("previous native amendment still unresolved; do not resend")
                 if p.side * (target - confirmation.trigger_price) <= 0:
                     self.store.update_intent(oid, raw["status"], protection_identity=identity,
                         managed_stop_price=str(confirmation.trigger_price),
-                        confirmed_stop_price=str(confirmation.trigger_price), stop_amend_pending=False)
+                        confirmed_stop_price=str(confirmation.trigger_price), stop_amend_pending=False,
+                        unknown_protection_since_ms=None)
                     continue  # Tick rounding must never loosen native protection.
                 quantity = D(raw.get("filled_quantity", str(confirmation.quantity)))
                 self._next_stop_sync_ms[oid] = self.clock_ms() + 1000
                 self.store.update_intent(oid, raw["status"], stop_amend_pending=True,
-                    target_stop_price=str(target), stop_target_version=version, protection_identity=identity)
+                    target_stop_price=str(target), stop_target_version=version, protection_identity=identity,
+                    stop_sent_price=str(target), stop_sent_version=version,
+                    unknown_protection_since_ms=raw.get("unknown_protection_since_ms") or self.clock_ms())
                 confirmation = self.exchange.amend_stop(stop_id, p.symbol, target, quantity)
                 if (not confirmation or not confirmation.active or confirmation.symbol != p.symbol
                     or not confirmation.native or confirmation.stop_id != stop_id
@@ -838,7 +940,7 @@ class LiveRuntime:
                     raise UnknownOutcome("stale native amendment acknowledgement")
                 self.store.update_intent(oid, raw["status"], managed_stop_price=str(target),
                     confirmed_stop_price=str(target), stop_confirmed_version=version,
-                    managed_stop_quantity=str(quantity), stop_amend_pending=False)
+                    managed_stop_quantity=str(quantity), stop_amend_pending=False, unknown_protection_since_ms=None)
         except Exception as exc:  # noqa: BLE001 - fail closed at runtime safety boundary
             self.coordinator.halt("native trailing protection unconfirmed: " + type(exc).__name__)
             self._exit(p, "native_trailing_unconfirmed", self.clock_ms())
@@ -1005,7 +1107,6 @@ class LiveRuntime:
             self.bootstrap_market()
             if self._stop.is_set():
                 return
-            self._socket_start()
             last_poll = 0
             while not self._stop.wait(.5):
                 self.heartbeat_ms = self.clock_ms()
@@ -1025,13 +1126,14 @@ class LiveRuntime:
                         for symbol in dirty_symbols:
                             if symbol in self.positions:
                                 self._sync_native_stops(self.positions[symbol])
+                        self._advance_bootstrap()
                         if self.clock_ms() - self._funding_attempt_ms > 60_000:
                             self._funding_attempt_ms = self.clock_ms()
                             try:
                                 self.refresh_funding()
                             except Exception as exc:  # noqa: BLE001 - fail closed at runtime safety boundary
                                 self._alert("真实资金费账单暂不可用：" + type(exc).__name__)
-                        if self.clock_ms() - self._metadata_ms > HOUR // 2:
+                        if self._bootstrap_complete and self.clock_ms() - self._metadata_ms > HOUR // 2:
                             self._refresh_metadata()
                         if self.clock_ms() - (self.exchange.clock_checked_ms or 0) > 30_000:
                             self.clock_offset_ms = self.exchange.sync_clock()
@@ -1042,8 +1144,10 @@ class LiveRuntime:
                             self.resume()
                         # A disconnected stream or absent actual ticker disables
                         # exposure immediately; hard stops remain exchange native.
-                        stale = [s for s in self.positions if not self._public_current or
-                            self.clock_ms() + (self.clock_offset_ms or 0) - self.tick_times.get(s, 0) > 10_000]
+                        stale = [s for s in self.positions if
+                            (s in self.tick_times or self.clock_ms()-getattr(self, "_streams_started_ms", 0) > 20_000)
+                            and (not self._public_current or self.clock_ms() + (self.clock_offset_ms or 0)
+                                - self.tick_times.get(s, 0) > 10_000)]
                         for symbol in stale:
                             self._exit(self.positions[symbol], "market_stream_stale", self.clock_ms())
                         if not self._private_current or not self._public_current:
@@ -1051,7 +1155,11 @@ class LiveRuntime:
                                 result = self.coordinator.cancel_residual(oid)
                                 if result:
                                     self._apply_snapshot(result)
-                        self.feed_status = f"{self.mode} 官方WebSocket + REST对账"
+                        for symbol, position in list(self.positions.items()):
+                            if symbol not in MAJORS and self.clock_ms() + (self.clock_offset_ms or 0) >= position.fill_time_ms + COOLDOWN:
+                                self._exit(position, "expiry_168h", self.clock_ms())
+                        self.feed_status = (f"{self.mode} 官方WebSocket + REST对账" if self._bootstrap_complete
+                            else "恢复仓位实时管理；历史由单独下载工人逐合约初始化")
                     if self.clock_ms() - last_poll > 10_000:
                         for symbol in sorted(self.ready_symbols):
                             self.poll_symbol(symbol)
@@ -1068,6 +1176,10 @@ class LiveRuntime:
             self.feed_status = "交易所模式启动失败；未绕过验收"
             self.halted = True
         finally:
+            self._bootstrap_cancel.set()
+            if self._bootstrap_pool is not None:
+                self._bootstrap_pool.shutdown(wait=True, cancel_futures=True)
+                self._bootstrap_pool = None
             if self.public_ws:
                 self.public_ws.stop()
             if self.private_ws:
@@ -1294,8 +1406,8 @@ class LiveRuntime:
                 if checks[key]["state"] == "passed" and now - (checks[key]["checked_at_ms"] or 0) >= HOUR:
                     current(key, "pending", "官方元数据已过期，等待重新验证", checks[key]["checked_at_ms"])
             mature = [s for s, state in self.indicators.items() if state.completed_hours >= 2327 and not state.gap_detected]
-            history_ok = bool(self.instruments) and set(self.instruments).issubset(mature)
-            current("history", "passed" if history_ok else "pending", f"连续完整小时≥2327：{len(mature)}/{len(self.instruments)}", now if self.indicators else None)
+            history_ok = self._bootstrap_complete and bool(self.ready_symbols) and self.ready_symbols.issubset(mature)
+            current("history", "passed" if history_ok else "pending", f"连续完整小时≥2327：{len(mature)}/{len(self.instruments)}；历史未完成或不足的合约禁止新增风险", now if self.indicators else None)
             live_times = [self.tick_times.get(s, 0) for s in self.ready_symbols]
             fresh = bool(live_times) and all(0 <= now + (self.clock_offset_ms or 0) - ts <= 3000 for ts in live_times)
             current("market_freshness", "passed" if fresh else "pending" if not any(live_times) else "failed", "全部启用标的ticker新鲜" if fresh else "等待全部启用标的新鲜ticker", min(live_times) if live_times else None)
@@ -1357,21 +1469,43 @@ class LiveRuntime:
                     "pnl": str(p.side * p.quantity * (mark - p.avg_price)), "reason": p.stop_reason,
                     "layers": clean([asdict(x) for x in p.layers])})
             readiness = self.readiness()
+            orders = []
+            intents = self.store.intents()
+            unresolved_ages = []
+            for raw in intents:
+                since = (raw.get("unknown_since_ms") or raw.get("created_ms")) if raw["status"] in {"UNKNOWN", "PENDING_SEND", "CREATED"} else None
+                if raw.get("stop_pending") or raw.get("stop_amend_pending"):
+                    since = raw.get("unknown_protection_since_ms") or since or raw.get("created_ms")
+                if since is not None:
+                    unresolved_ages.append(max(0, self.clock_ms()-since))
+                if raw["client_oid"] not in self.pending and raw["status"] not in {"UNKNOWN", "PENDING_SEND", "CREATED"}:
+                    continue
+                meta = self.pending.get(raw["client_oid"], {})
+                orders.append({"client_oid": raw["client_oid"], "symbol": raw["symbol"],
+                    "quantity": raw["quantity"], "price": raw.get("reference_price"),
+                    "strategy": meta.get("strategy"), "status": raw["status"],
+                    "created_ms": raw.get("created_ms"), "updated_ms": raw.get("updated_ms"),
+                    "unknown_since_ms": raw.get("unknown_since_ms") or (raw.get("created_ms") if raw["status"] == "UNKNOWN" else None)})
+            tick_ages = [max(0, self.clock_ms() + (self.clock_offset_ms or 0)-self.tick_times[s])
+                for s in self.ready_symbols if self.tick_times.get(s)]
             return clean({"mode": self.mode, "strategy": self.strategy,
+                "unknown_age_ms": max(unresolved_ages) if unresolved_ages else None,
                 "live_ready": not readiness.blockers(), "readiness": asdict(readiness),
                 "halted": self.halted or bool(self.store.get_state("execution_halt")),
                 "account": {"wallet": self.account.get("usdtEquity", self.account.get("accountEquity", "0")),
                     "equity": self.equity(), "used_margin": self.used_margin(),
                     "free_margin": self.account.get("available", "0")}, "positions": positions,
-                "orders": [{"client_oid": oid, "symbol": meta["signal"]["symbol"],
-                    "quantity": meta["sizing"]["quantity"], "price": meta["signal"]["price"],
-                    "strategy": meta["strategy"], "status": (self.store.get_intent(oid) or {}).get("status", "PREPARED")}
-                    for oid, meta in self.pending.items()], "alerts": self.alerts[-20:],
+                "orders": orders, "alerts": self.alerts[-20:],
                 "events": self.store.events(100), "bootstrap": list(self.bootstrap.values()),
                 "monitoring_count": self.monitoring_count, "ready_symbols": len(self.ready_symbols),
                 "feed": {"status": self.feed_status, "last_bar_ms": self.last_bar_ms,
                     "heartbeat_ms": self.heartbeat_ms, "tick_queue_depth": self._ticks.qsize(),
+                    "tick_age_ms": max(tick_ages) if tick_ages else None,
+                    "tick_min_age_ms": min(tick_ages) if tick_ages else None,
                     "tick_queue_capacity": self._ticks.maxsize, "tick_path_complete": self.tick_path_complete,
+                    "bootstrap_complete": self._bootstrap_complete,
+                    "history_worker_count": int(self._bootstrap_pool is not None),
+                    "history_queued_symbols": len(self._bootstrap_symbols),
                     "tick_metrics": dict(self.tick_metrics),
                     "clock_offset_ms": self.clock_offset_ms, "public_ws": self._public_current,
                     "private_ws": self._private_current, "rest_reconciled": self._rest_reconciled},

@@ -210,6 +210,11 @@ class ExecutionCoordinator:
         self.store.set_state("execution_halt", reason)
         self.store.event("execution_halt", {"reason": reason, "time_ms": self.clock_ms()})
 
+    def _unknown(self, client_oid: str, **fields: Any) -> None:
+        previous = self.store.get_intent(client_oid) or {}
+        self.store.update_intent(client_oid, "UNKNOWN",
+            unknown_since_ms=previous.get("unknown_since_ms") or self.clock_ms(), **fields)
+
     def submit_entry(self, intent: OrderIntent, health: HealthSnapshot) -> OrderSnapshot | None:
         health.check()
         if self.mode != "paper":
@@ -231,7 +236,7 @@ class ExecutionCoordinator:
             self.store.update_intent(intent.client_oid, "REJECTED", reason=str(exc))
             return None
         except Exception as exc:  # noqa: BLE001 - any post-send adapter error has an unknown venue outcome
-            self.store.update_intent(intent.client_oid, "UNKNOWN", reason=type(exc).__name__)
+            self._unknown(intent.client_oid, reason=type(exc).__name__)
             self.halt("entry outcome UNKNOWN; query clientOid before any new exposure")
             return self.reconcile(intent.client_oid)
         return self._process(intent, snapshot)
@@ -272,7 +277,9 @@ class ExecutionCoordinator:
                 self.halt("entry fill symbol/side mismatch")
                 raise ExecutionBlocked("entry fill mismatch")
         self._ingest(snapshot)
-        self.store.update_intent(intent.client_oid, snapshot.status, order_id=snapshot.order_id, filled_quantity=str(snapshot.filled_quantity))
+        self.store.update_intent(intent.client_oid, snapshot.status, order_id=snapshot.order_id,
+            filled_quantity=str(snapshot.filled_quantity), unknown_since_ms=(previous.get("unknown_since_ms")
+                or self.clock_ms()) if snapshot.status == "UNKNOWN" else None)
         if snapshot.status == "UNKNOWN":
             self.halt("venue order state UNKNOWN")
             return snapshot
@@ -294,7 +301,7 @@ class ExecutionCoordinator:
                 return self._process(intent, final)
             except (UnknownOutcome, VenueRejected, TimeoutError, ConnectionError, OSError) as exc:
                 self.halt("residual cancellation UNKNOWN: " + type(exc).__name__)
-                self.store.update_intent(intent.client_oid, "UNKNOWN")
+                self._unknown(intent.client_oid)
         return snapshot
 
     def cancel_residual(self, client_oid: str) -> OrderSnapshot | None:
@@ -330,7 +337,8 @@ class ExecutionCoordinator:
                 # Only a known previous outcome permits a new stop request.
                 if prior.get("stop_pending"):
                     raise UnknownOutcome("previous stop request remains unresolved")
-                self._protection_state(intent.client_oid, protection_status="PROTECTING", stop_pending=True)
+                self._protection_state(intent.client_oid, protection_status="PROTECTING", stop_pending=True,
+                    unknown_protection_since_ms=prior.get("unknown_protection_since_ms") or self.clock_ms())
                 stop_id = self.exchange.protect_position(intent, quantity)
                 self._protection_state(intent.client_oid, protection_status="PROTECTING", stop_id=stop_id, stop_pending=False)
                 confirmation = self.exchange.query_stop(stop_id, intent.symbol)
@@ -339,7 +347,8 @@ class ExecutionCoordinator:
                 raise UnknownOutcome("native stop read-back did not confirm full coverage")
             self._protection_state(intent.client_oid, protection_status="PROTECTED", stop_id=stop_id,
                 protected_quantity=str(quantity), confirmed_stop_price=str(confirmation.trigger_price),
-                managed_stop_price=str(confirmation.trigger_price), position_status="OPEN")
+                managed_stop_price=str(confirmation.trigger_price), position_status="OPEN",
+                unknown_protection_since_ms=None if not prior.get("stop_amend_pending") else prior.get("unknown_protection_since_ms"))
         except (ExecutionBlocked, UnknownOutcome, VenueRejected, TimeoutError, ConnectionError, OSError):
             self.halt("native stop unconfirmed; reduce-only emergency exit required")
             # Cancel first so the remainder cannot refill after an emergency exit.
@@ -361,7 +370,7 @@ class ExecutionCoordinator:
         try:
             snapshot = self.exchange.query_order(client_oid, intent.symbol)
             if snapshot is None:
-                self.store.update_intent(client_oid, "UNKNOWN")
+                self._unknown(client_oid)
                 self.halt("REST did not find intent; absence is not permission to resend")
                 return None
             return self._process(intent, snapshot)

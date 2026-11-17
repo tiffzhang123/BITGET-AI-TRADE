@@ -54,3 +54,16 @@ def test_paper_backfills_internal_gap_not_only_first_missing_bar():
     candles = runtime.collect_symbol("SOLUSDT")
     assert [c.open_time_ms for c in candles] == [BAR_MS, 2*BAR_MS, 3*BAR_MS]
     assert public.calls == [(BAR_MS, 4*BAR_MS)]
+
+
+def test_paper_failed_symbol_tiers_do_not_block_other_ready_symbols():
+    from bitget_ai_trade.market import Instrument
+    from bitget_ai_trade.strategy import LeverageTier, Signal
+
+    runtime = Runtime(SQLiteStore(":memory:"))
+    for symbol in ("SOLUSDT", "ETHUSDT"):
+        runtime.instruments[symbol] = Instrument(symbol, symbol.removesuffix("USDT"), D(".01"), D(".001"), D(".001"), D(5), 10)
+    runtime.ready_symbols.add("SOLUSDT")
+    runtime.tiers["SOLUSDT"] = [LeverageTier(10, D(1000000))]
+    assert runtime.diagnostics()["checks"]["tiers"]["state"] == "passed"
+    assert not runtime.submit_signal(Signal("ETHUSDT", 1, runtime.clock_ms(), D(100), D(1000000)))

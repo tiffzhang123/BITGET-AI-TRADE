@@ -1,3 +1,22 @@
+# 界面重设计与集成复核（2026-11-17）
+
+已实际完成策略观察台前端重设计：深蓝灰监控界面、顶部固定策略/模式/引擎/同步与四条外部通道、五个可深链导航、仓位目标止损与已确认保护并列、运行控制与禁用原因、设置独立视图、桌面和手机布局、键盘跳转与焦点。API/SSE/nonce/控制鉴权、后端保存策略与 DRAINING 原语保持；本轮未修改策略或执行后端。Paper 的 REST 行情不冒充公共 WS；“页面已连接”只表示本机状态推送。
+
+实际最终验证：
+
+- `.venv/bin/python -m pytest -q`：**327 passed，7 条上游弃用警告**（7.36 秒，无失败）。
+- `.venv/bin/ruff check --select E4,E7,E9,F src tests`：**All checks passed**。
+- 提取内联脚本后 `node --check /tmp/bitget-ui/dashboard.js`：通过。
+- 本机 `run --mode paper --symbols BTCUSDT --db /tmp/bitget-ui/workbench.db --port 8765` 实际启动为 idle；HTTP 状态与页面可读，未启动交易引擎。验收完成后仅向该 QA 进程 PID 23183 发送 SIGINT，session 正常退出码 0，8765 端口已关闭；未批量终止其他进程。
+- Chromium / Playwright 真实浏览器检查（`node /tmp/bitget-ui/review.cjs`、`node /tmp/bitget-ui/acceptance.cjs`）：**12 项行为通过、0 页面脚本错误**。覆盖唯一 DOM id、表单名称、键盘跳至内容、设置深链与隐藏面板、控制请求 token、提交即清空敏感输入、请求处理中标签与 aria-busy、目标/确认保护分离、WS/REST 异常、DRAINING 禁止恢复且保留剩余仓位和对账条件、390px 无页面横向溢出、手机 sticky 不遮挡导航。
+- 实际待启动服务截图：`docs/assets/dashboard-desktop.png`（1366px）与 `dashboard-mobile.png`（390px）。浏览器行为测试的持仓/异常样例只在隔离页面注入、带明确演示提示，不加入生产页面，也不把示例截图作为交易证据。所有变更请求由浏览器拦截，不发送 Bitget、AI 或钉钉请求。
+
+设计系统及交互约束见 `docs/界面设计规范.md`，操作指南已补充导航说明。浏览器复核曾发现新布局重复配对 id，已修复并重跑完整行为验收和全套测试。Cloud desktop 工具未提供共享桌面控制，因此截图使用已安装 Chromium 的 headless runner；未声称共享桌面现场操作。
+
+边界：本轮通过的是本机自动化与浏览器界面验收，**Windows 实机、真实 Demo/Live 交易、长时间浸泡、真实模型/通知服务仍未验收**。Native Nautilus TradingNode Bitget 执行适配器仍未实现。下方早期 WIP 数字仅为历史记录，本轮最终结果以上述命令为准。
+
+---
+
 # 开发进度（2026-11-17 阶段开发快照）
 
 本次是用户要求立即保存的 **WIP 快照**，不是完成验收版本。此前阶段 158 tests；本轮恢复控制面未完成改动后，首次全量实际结果为 **213 passed / 3 failed**，失败位于新增 Supervisor 回归。现已修复这三处（诊断异常实际禁止新增风险、恢复不掩盖真实暂停、同状态原因变化记录）。随后一次集成全量实际结果 **279 passed / 1 failed**：实时保护身份持久化新增代码与旧测试直接注入 pending 的边界待修，仍在开发。不能把未完成的最终复核写成通过。

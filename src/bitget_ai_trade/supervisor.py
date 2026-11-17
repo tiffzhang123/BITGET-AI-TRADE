@@ -6,6 +6,7 @@ safely draining. A stop request never means force-exit, and cannot erase exposur
 from __future__ import annotations
 
 import inspect
+import json
 import re
 import threading
 import time
@@ -72,6 +73,9 @@ class Supervisor:
         self._monitor: threading.Thread | None = None
         self._watchdog: threading.Thread | None = None
         self._tick_lock = threading.Lock()
+        self._gate_lock = threading.RLock()
+        self._risk_epoch = 0
+        self._cancel_requested = False
         self._factory = engine_factory or default_engine_factory
         self._engine_db_dir = Path(engine_db_dir or (Path(store.path).parent if store.path != ":memory:" else "data"))
         self._engine_db_override = Path(engine_db) if engine_db is not None else None
@@ -93,7 +97,7 @@ class Supervisor:
         self._check_signatures: dict[str, tuple] = {}
         self._last_sync_ms: int | None = None
         lifecycle = store.get_state("ui.lifecycle", {})
-        self._drain_requested = lifecycle.get("phase") == "draining"
+        self._drain_requested = lifecycle.get("drain_requested", lifecycle.get("phase") == "draining")
         self._phase = "draining" if self._drain_requested else "idle"
         self._reason = "已保存排空请求；请配置相同账户并启动以继续管理，不能恢复扫描" if self._drain_requested else "等待在页面配置并启动"
         self._last_transition_ms = self.clock_ms()
@@ -103,10 +107,13 @@ class Supervisor:
         self._stop_blockers: list[str] = []
         self._last_error: str | None = None
         self._last_remaining = None
+        self._engine_event_cursor = 0
+        self._risk_signature = None
         self._state_version = 0
         self._probe_started_ms: int | None = None
         self._watchdog_faults: tuple = ()
         self._ai = None
+        self._ai_status_signature = None
         from .monitoring import AIMonitor
         self._ai = AIMonitor(on_action=self._ai_action, clock_ms=self.clock_ms)
         self._notifier = notifier
@@ -136,7 +143,8 @@ class Supervisor:
 
     def _event(self, field: str, before, after, reason: str, *, category: str = "selfcheck") -> None:
         now = self.clock_ms()
-        self._state_version += 1
+        if field != "ai_status":
+            self._state_version += 1
         payload = {"field": field, "before": before, "after": after, "reason": reason, "checked_at_ms": now}
         event_id = self.store.event("CONTROL_STATE_CHANGED", payload, now)
         if self._notifier is not None:
@@ -155,7 +163,8 @@ class Supervisor:
         before = self._phase
         self._phase, self._reason = phase, reason
         self._last_transition_ms = self.clock_ms()
-        self.store.set_state("ui.lifecycle", {"phase": phase, "mode": self.mode, "updated_ms": self._last_transition_ms})
+        self.store.set_state("ui.lifecycle", {"phase": phase, "mode": self.mode,
+                             "drain_requested": self._drain_requested, "updated_ms": self._last_transition_ms})
         self._event("phase", before, phase, reason)
 
     def configure_connection(self, *, mode: str, symbols: list[str], api_key: str = "",
@@ -212,10 +221,12 @@ class Supervisor:
                 # Inhibit before starting the thread: a persisted draining request
                 # must never leave a short window in which scanning can resume.
                 engine.halted = True
+                engine._control_inhibit = True
                 if hasattr(engine,"_user_halted"):
                     engine._user_halted = True
                 self._engine, self._engine_store = engine,engine_store
                 self._engine_lock = engine_lock
+                self._engine_event_cursor = max((e["id"] for e in engine_store.events(1)), default=0)
                 self._initial_inhibit = not self._drain_requested
                 self._drain_halted = False
                 self._checks.clear()
@@ -234,7 +245,7 @@ class Supervisor:
                 engine_lock.release()
                 engine_store.close()
                 self._last_error = "引擎启动失败，请检查本机配置；敏感错误内容已隐藏"
-                self._transition("failed",self._last_error)
+                self._transition("draining" if self._drain_requested else "failed",self._last_error)
                 raise ControlError(self._last_error) from None
         return {"accepted":True,"phase":phase}
 
@@ -248,9 +259,13 @@ class Supervisor:
     def _inhibit(self, engine) -> None:
         # Set the risk gate before any lock-taking cancellation or REST audit.
         # The existing engine thread continues exits and reconciliation.
-        engine.halted = True
-        if hasattr(engine, "_user_halted"):
-            engine._user_halted = True
+        with self._gate_lock:
+            self._risk_epoch += 1
+            engine._control_inhibit = True
+            engine.halted = True
+            if hasattr(engine, "_user_halted"):
+                engine._user_halted = True
+            self._cancel_requested = True
 
     def _watchdog_tick(self) -> None:
         """Independent of a blocked diagnostic REST call and the AI provider."""
@@ -300,6 +315,18 @@ class Supervisor:
                         "mode": config.get("mode", "read_only")}, "AI观察配置已更新，交易凭证不会发送给模型")
         return self._ai.snapshot()
 
+    def test_ai(self) -> dict:
+        return self._ai.test()
+
+    def _refresh_ai_status(self) -> None:
+        status = self._ai.snapshot()
+        signature = (status.get("last_status"), status.get("suggestion"), status.get("consecutive_failures"))
+        with self._lock:
+            if signature != self._ai_status_signature:
+                self._ai_status_signature = signature
+                self._event("ai_status", None, {"status":status.get("last_status"),
+                    "suggestion":status.get("suggestion")}, "AI观察状态变化；本地安全监测持续运行",category="alerts")
+
     def _ai_action(self, action: str, version: int) -> bool:
         with self._lock:
             if version != self._state_version or self._engine is None:
@@ -330,6 +357,13 @@ class Supervisor:
                 return
             self._probe_started_ms = self.clock_ms()
             try:
+                with self._gate_lock:
+                    cancel, epoch = self._cancel_requested, self._risk_epoch
+                if cancel:
+                    engine.halt()
+                    with self._gate_lock:
+                        if epoch == self._risk_epoch:
+                            self._cancel_requested = False
                 snapshot,diagnostics = self._collect(engine)
             except Exception:  # noqa: BLE001 -- trust no raw exception containing credentials
                 self._inhibit(engine)
@@ -359,6 +393,16 @@ class Supervisor:
                 if self._engine is not engine:
                     return
                 self._engine_snapshot = snapshot
+                signature = json.dumps({"positions":[{k:p.get(k) for k in
+                    ("symbol","side","quantity","strategy","stop_price","target_stop_price","confirmed_stop_price","protection_confirmed")}
+                    for p in snapshot.get("positions",[])],"orders":[{k:o.get(k) for k in
+                    ("client_oid","symbol","quantity","price","status","unknown_since_ms","expires_at")}
+                    for o in snapshot.get("orders",[])],
+                    "readiness":snapshot.get("readiness",{})}, sort_keys=True, default=str)
+                if signature != self._risk_signature:
+                    self._state_version += 1
+                    self._risk_signature = signature
+                self._forward_engine_events(snapshot)
                 self._last_sync_ms = diagnostics.get("last_sync_ms")
                 for key,check in normalized.items():
                     # Log true state changes, not an age counter every second.
@@ -376,23 +420,27 @@ class Supervisor:
             if draining:
                 self._advance_drain(engine,snapshot)
             elif failed:
-                self._inhibit(engine)
-                try:
-                    engine.halt()
-                except Exception:  # noqa: BLE001 -- retain engine; no unproven detach
-                    pass
+                if not engine.halted:
+                    self._inhibit(engine)
                 with self._lock:
                     if not initial:
                         self._paused = True
                     self._transition("paused" if self._paused else "starting","自检或实时对账未通过，新增风险已禁止；保留已有退出管理")
             elif initial and normalized and not pending and not paused:
+                with self._gate_lock:
+                    epoch = self._risk_epoch
                 try:
                     engine.resume()
                 except Exception:  # noqa: BLE001 -- native readiness remains the final authority
                     return
                 with self._lock:
-                    self._initial_inhibit = False
-                    self._transition("running","实际自检通过，已允许策略处理新信号")
+                    with self._gate_lock:
+                        if self._engine is engine and epoch == self._risk_epoch and not self._drain_requested and not self._paused:
+                            engine._control_inhibit = False
+                            self._initial_inhibit = False
+                            self._transition("running","实际自检通过，已允许策略处理新信号")
+                        else:
+                            self._inhibit(engine)
             elif paused:
                 with self._lock:
                     self._transition("paused","暂停新增风险；已有仓位继续管理退出")
@@ -464,6 +512,7 @@ class Supervisor:
                 self._transition("stopped","引擎未运行；本地页面继续保留")
                 return {"accepted":True,"phase":"stopped"}
             self._drain_requested,self._paused = True,False
+            self._inhibit(self._engine)
             self._drain_halted = False
             self._transition("draining","安全停止请求已接受：禁新增、查证撤入场余单，现仓自然退出后再停止引擎")
         self.tick()
@@ -477,6 +526,7 @@ class Supervisor:
             if self._drain_requested:
                 return {"accepted":True,"phase":"draining"}
             self._paused = True
+            self._inhibit(engine)
             self._initial_inhibit = False
             self._transition("paused","暂停新增风险请求已接受，正在查证入场余单；已有仓位继续退出管理")
         try:
@@ -494,13 +544,21 @@ class Supervisor:
                 raise ControlError("交易引擎未启动")
             if self._watchdog_faults or any(c["state"] in {"failed", "pending"} for c in self._checks.values()):
                 raise ControlError("实时检查或独立安全监测尚未通过，不能恢复")
+            with self._gate_lock:
+                epoch = self._risk_epoch
+                engine._control_inhibit = True
         try:
             engine.resume()
         except Exception:
             raise ControlError("实际自检或对账尚未通过，无法恢复新增风险") from None
         with self._lock:
-            self._paused,self._initial_inhibit = False,False
-            self._transition("running","恢复处理之后的新信号，不追补暂停期间阈值，不重置冷却与期限")
+            with self._gate_lock:
+                if self._engine is not engine or self._drain_requested or epoch != self._risk_epoch:
+                    self._inhibit(engine)
+                    raise ControlError("恢复期间状态已改变，新增风险仍禁止")
+                engine._control_inhibit = False
+                self._paused,self._initial_inhibit = False,False
+                self._transition("running","恢复处理之后的新信号，不追补暂停期间阈值，不重置冷却与期限")
         return {"accepted":True,"phase":"running"}
 
     def switch_strategy(self,name:str) -> None:
@@ -509,10 +567,11 @@ class Supervisor:
         with self._lock:
             before,self.selected_strategy = self.selected_strategy,name
             self.store.set_state("ui.selected_strategy",name)
-            if self._engine is not None:
-                self._engine.switch_strategy(name)
+            engine = self._engine
             if before != name:
                 self._event("selected_strategy",before,name,"仅影响新信号，已有持仓与挂单保留原策略")
+        if engine is not None:
+            engine.switch_strategy(name)
 
     def configure_notifications(self,**config) -> dict:
         if self._notifier is None:
@@ -520,6 +579,24 @@ class Supervisor:
         self._notifier.configure(**config)
         self.store.event("NOTIFICATION_CONFIGURATION",{"configured":True,"enabled":bool(config.get("enabled"))},self.clock_ms())
         return self._notifier.snapshot()
+
+    def _forward_engine_events(self, snapshot: dict) -> None:
+        page = self._engine_store.events_forward(self._engine_event_cursor) if self._engine_store else []
+        for event in sorted(page or snapshot.get("events", []), key=lambda e:e.get("id",0)):
+            event_id = event.get("id",0)
+            if not isinstance(event_id,int) or event_id <= self._engine_event_cursor:
+                continue
+            self._engine_event_cursor = event_id
+            kind = event.get("kind","")
+            category = "alerts" if any(x in kind for x in ("ALERT","FAILED","CONFLICT","HALT")) else \
+                "positions" if any(x in kind for x in ("POSITION","EXIT","FUNDING")) else \
+                "orders" if any(x in kind for x in ("ORDER","FILL","STOP","ENTRY","LIMIT")) else None
+            if category and self._notifier is not None:
+                self._state_version += 1
+                # Forward fixed metadata only, never raw runtime payload text.
+                self._notifier.enqueue({"id":f"engine:{self.mode}:{event_id}","kind":kind,
+                    "category":category,"timestamp_ms":event.get("ts_ms"),
+                    "reason":"交易引擎状态变化，请在本机工作台核对"})
 
     def test_notification(self) -> dict:
         if self._notifier is None:
@@ -545,7 +622,7 @@ class Supervisor:
                 "symbols":list(self.symbols),"last_sync_ms":self._last_sync_ms if active else None,
                 "sync_age_ms":max(0,now-self._last_sync_ms) if active and self._last_sync_ms is not None else None,
                 "checks":list(checks.values()),"failed_checks":failed,"api_configured":configured,
-                "key_hint":("••••"+self._credentials.key[-4:]) if configured else None,
+                "key_hint":None,
                 "last_transition_ms":self._last_transition_ms,"last_error":self._last_error,
                 "live_enabled":self.enable_live and bool(self.acceptance_evidence)}
             empty_account = {"wallet":None,"equity":None,"used_margin":None,"free_margin":None}
@@ -554,34 +631,51 @@ class Supervisor:
                 "halted":bool(getattr(self._engine,"halted",False)) or self._phase in {"paused","draining","starting","failed"},
                 "account":base.get("account",empty_account),"positions":base.get("positions",[]) if active else [],
                 "orders":base.get("orders",[]) if active else [],"alerts":base.get("alerts",[]) if active else [],
-                "events":self.store.events(100),"feed":base.get("feed",{"status":"交易引擎未启动；未连接交易所"}),
+                "events":sorted([*[{**e,"source":"control"} for e in self.store.events(100)],
+                    *[{**e,"source":"engine"} for e in base.get("events",[])]],
+                    key=lambda e:(e.get("ts_ms",0),e.get("id",0)))[-100:],
+                "feed":base.get("feed",{"status":"交易引擎未启动；未连接交易所"}),
                 "equity_curve":base.get("equity_curve",[]),"supervisor":summary,
                 "controls":{"can_start":not active,"can_stop":active and not self._drain_requested,
                     "can_pause":active and not self._drain_requested and not self._paused,
                     "can_resume":active and self._paused and not self._drain_requested,
                     "stop_blockers":list(self._stop_blockers)},
                 "state_version":self._state_version,
+                "heartbeat_ms":getattr(self._engine,"heartbeat_ms",None) if active else None,
+                "protection":{"confirmed":all(p.get("protection_confirmed") is True for p in base.get("positions",[])),
+                    "target_count":sum(p.get("target_stop_price") is not None for p in base.get("positions",[])),
+                    "confirmed_count":sum(p.get("protection_confirmed") is True for p in base.get("positions",[])),
+                    "unprotected_count":sum(p.get("protection_confirmed") is False for p in base.get("positions",[]))},
                 "monitoring":{"watchdog_enabled":True,"faults":list(self._watchdog_faults),
                     "diagnostic_in_progress":self._probe_started_ms is not None,
                     "ai":self._ai.snapshot() if self._ai else {"enabled":False}},
-                "resources":{"process_threads":threading.active_count(),
+                "resources":{**self._resource_snapshot(),
                     "supervisor_workers":sum(t is not None and t.is_alive() for t in (self._monitor,self._watchdog))},
                 "notifications":self._notifier.snapshot() if self._notifier else {"configured":False,"enabled":False,"last_status":"not_configured"}}
+
+    def _resource_snapshot(self) -> dict:
+        from .process_lock import resource_snapshot
+        resources = resource_snapshot()
+        feed = self._engine_snapshot.get("feed",{})
+        return {**resources, "engine_instance_id":self._engine_lock.instance_id if self._engine_lock else None,
+                "process_threads":threading.active_count(), "worker_count":sum(resources["workers"].values()),
+                "queue_size":feed.get("tick_queue_depth",0),"queue_capacity":feed.get("tick_queue_capacity",0)}
 
     def _monitor_loop(self) -> None:
         while not self._stop.wait(.5):
             try:
                 self.tick()
+                self._refresh_ai_status()
             except Exception:  # noqa: BLE001 -- local control server must stay reachable during trading faults
                 with self._lock:
                     self._last_error = "控制状态刷新失败，已保留运行实例，请核查自检结果"
 
     def close(self) -> None:
-        """Close control plane only when checked safe; otherwise keep manager alive."""
+        """Close an idle UI or verified stopped engine, retaining any saved drain."""
         self.stop_engine()
         self.tick()
         with self._lock:
-            if self._engine is not None or self._drain_requested:
+            if self._engine is not None:
                 raise ControlError("仍在排空或对账未知，控制服务不能宣称已安全关闭")
             self._stop.set()
             self._credentials = None

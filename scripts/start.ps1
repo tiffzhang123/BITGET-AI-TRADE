@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [ValidateSet("", "paper", "demo", "live")]
     [string]$Mode = "",

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from pathlib import Path
 
 import pytest
@@ -37,6 +38,16 @@ class FakeEngine:
         self.start_calls = self.safe_stop_calls = self.halt_calls = self.exit_calls = 0
         self.halted_at_start = None
         self.start_error = None
+
+    @property
+    def halted(self):
+        # Match the engine's independent supervisor gate: a delayed internal
+        # resume cannot override a newer pause/stop request.
+        return self._halted or getattr(self, "_control_inhibit", False)
+
+    @halted.setter
+    def halted(self, value):
+        self._halted = bool(value)
 
     def start(self, paused=False):
         self.start_calls += 1
@@ -101,6 +112,7 @@ class FakeEngine:
             "orders": [
                 {"client_oid": oid, "status": "UNKNOWN" if self.unknown else "NEW"} for oid in self.pending
             ],
+            "events": self.store.events(100),
             "feed": {"private_ws": True, "public_ws": True, "rest_reconciled": self.reconciled},
             "readiness": {"rest_reconciled": self.reconciled, "native_stop_readback_verified": True},
         }
@@ -429,3 +441,295 @@ def test_idle_credentials_configuration_does_not_claim_authentication(environmen
     assert checks["account_balance"]["state"] == "pending"
     assert snapshot["live_ready"] is False and details(supervisor)["last_sync_ms"] is None
     assert engines == []
+
+
+
+def test_stop_closes_risk_gate_immediately_while_real_diagnostic_call_is_blocked(environment):
+    supervisor, *_ = environment
+    engine = start_paper(environment)
+    engine.positions["BTCUSDT"] = object()
+    entered, release = threading.Event(), threading.Event()
+    original = engine.diagnostics
+
+    def blocked_diagnostics():
+        entered.set()
+        if not release.wait(timeout=3):
+            raise RuntimeError("test failed to release diagnostic probe")
+        return original()
+
+    engine.diagnostics = blocked_diagnostics
+    worker = threading.Thread(target=supervisor.tick)
+    worker.start()
+    try:
+        assert entered.wait(timeout=1)
+        result = supervisor.stop_engine()
+        assert result["phase"] == "draining"
+        assert engine.halted, "busy diagnostics cannot postpone the safe-stop risk gate"
+        assert engine.thread.is_alive() and engine.safe_stop_calls == 0
+        assert worker.is_alive(), "the risk gate must close before the blocked diagnostic finishes"
+    finally:
+        release.set()
+        worker.join(timeout=3)
+        engine.diagnostics = original
+    assert not worker.is_alive()
+    engine.positions.clear()
+    supervisor.tick()
+    assert details(supervisor)["phase"] == "stopped"
+
+
+@pytest.mark.parametrize("initial", [False, True], ids=["manual-resume", "startup-resume"])
+def test_safe_stop_wins_over_a_delayed_resume_without_a_risk_window(environment, initial):
+    from bitget_ai_trade.supervisor import ControlError
+
+    supervisor, _, engines, *_ = environment
+    if initial:
+        supervisor.start()
+        engine = engines[-1]
+    else:
+        engine = start_paper(environment)
+        supervisor.halt()
+    engine.positions["BTCUSDT"] = object()
+    entered, release = threading.Event(), threading.Event()
+    observed_gates, errors = [], []
+
+    def delayed_resume():
+        entered.set()
+        if not release.wait(timeout=3):
+            raise RuntimeError("test failed to release resume")
+        engine.halted = False
+        observed_gates.append(engine.halted)
+
+    engine.resume = delayed_resume
+
+    def attempt_resume():
+        try:
+            supervisor.tick() if initial else supervisor.resume()
+        except ControlError as exc:
+            errors.append(exc)
+
+    worker = threading.Thread(target=attempt_resume)
+    worker.start()
+    try:
+        assert entered.wait(timeout=1)
+        supervisor.stop_engine()
+        assert details(supervisor)["phase"] == "draining"
+        assert engine.halted and engine.thread.is_alive()
+    finally:
+        release.set()
+        worker.join(timeout=3)
+    assert not worker.is_alive()
+    assert observed_gates == [True], "a delayed engine resume must never open the independent control gate"
+    assert bool(errors) is (not initial)
+    assert engine.halted
+    assert details(supervisor)["phase"] == "draining"
+    assert supervisor._drain_requested
+    assert engine.exit_calls == 0
+    engine.positions.clear()
+    supervisor.tick()
+    assert details(supervisor)["phase"] == "stopped"
+
+
+@pytest.mark.parametrize("failure_stage", ["factory", "start"])
+def test_draining_start_failure_preserves_request_across_another_restart(environment, failure_stage):
+    from bitget_ai_trade.supervisor import ControlError
+
+    _, store, engines, _, _, make, _ = environment
+    store.set_state("ui.lifecycle", {"phase": "draining", "drain_requested": True, "mode": "paper"})
+    draining = make()
+    original_factory = draining._factory
+
+    def failing_factory(config, engine_store):
+        if failure_stage == "factory":
+            raise RuntimeError(f"constructor unavailable {SECRET}")
+        engine = original_factory(config, engine_store)
+        engine.start_error = f"start unavailable {SECRET}"
+        return engine
+
+    draining._factory = failing_factory
+    with pytest.raises(ControlError):
+        draining.start()
+    assert details(draining)["phase"] == "draining"
+    assert SECRET not in json.dumps(store.events(1000))
+    restarted = make()
+    assert details(restarted)["phase"] == "draining"
+    with pytest.raises(ControlError):
+        restarted.resume()
+    restarted.start()
+    assert engines[-1].halted_at_start is True
+    assert details(restarted)["phase"] == "draining"
+    restarted.tick()
+    assert details(restarted)["phase"] == "stopped"
+
+
+def test_blocked_strategy_change_keeps_status_and_independent_watchdog_available(environment):
+    supervisor, _, _, _, now, *_ = environment
+    engine = start_paper(environment)
+    entered, release = threading.Event(), threading.Event()
+    status_done, watchdog_done = threading.Event(), threading.Event()
+    failures = []
+
+    def blocked_switch(name):
+        entered.set()
+        if not release.wait(timeout=3):
+            raise RuntimeError("test failed to release strategy switch")
+        engine.strategy = name
+
+    engine.switch_strategy = blocked_switch
+
+    def switch():
+        try:
+            supervisor.switch_strategy("V004精选")
+        except Exception as exc:
+            failures.append(exc)
+
+    strategy_worker = threading.Thread(target=switch)
+    strategy_worker.start()
+    status_worker = watchdog_worker = None
+    try:
+        assert entered.wait(timeout=1)
+        supervisor._probe_started_ms = now[0]
+        now[0] += 15001
+
+        def status():
+            supervisor.snapshot()
+            status_done.set()
+
+        def watchdog():
+            supervisor._watchdog_tick()
+            watchdog_done.set()
+
+        status_worker = threading.Thread(target=status)
+        watchdog_worker = threading.Thread(target=watchdog)
+        status_worker.start()
+        watchdog_worker.start()
+        assert status_done.wait(timeout=1), "status cannot wait for the engine's strategy lock"
+        assert watchdog_done.wait(timeout=1), "watchdog cannot wait for the engine's strategy lock"
+        assert engine.halted
+        assert strategy_worker.is_alive()
+        assert "diagnostic_stale" in supervisor.snapshot()["monitoring"]["faults"]
+    finally:
+        release.set()
+        for worker in (strategy_worker, status_worker, watchdog_worker):
+            if worker is not None:
+                worker.join(timeout=3)
+        supervisor._probe_started_ms = None
+    assert not failures
+    supervisor.stop_engine()
+
+
+def test_engine_order_position_and_alert_events_are_forwarded_once_without_raw_payload(environment):
+    supervisor, *_ = environment
+    engine = start_paper(environment)
+
+    class RecordingNotifier:
+        def __init__(self):
+            self.events = []
+
+        def enqueue(self, event):
+            self.events.append(event)
+            return True
+
+        def snapshot(self):
+            return {"enabled": True, "configured": True}
+
+    notifier = RecordingNotifier()
+    supervisor._notifier = notifier
+    kinds = ("ORDER_STATE", "VENUE_POSITION_CLOSED", "EXCHANGE_ALERT")
+    ids = [engine.store.event(kind, {"reason": SECRET, "api_secret": SECRET}, environment[4][0]) for kind in kinds]
+    supervisor.tick()
+    forwarded = [event for event in notifier.events if event["id"].startswith("engine:")]
+    assert [event["kind"] for event in forwarded] == list(kinds)
+    assert [event["category"] for event in forwarded] == ["orders", "positions", "alerts"]
+    assert SECRET not in json.dumps(forwarded)
+    assert all(any(event["id"].endswith(f":{identity}") for event in forwarded) for identity in ids)
+    visible = [event for event in supervisor.snapshot()["events"] if event.get("source") == "engine"]
+    assert {event["kind"] for event in visible}.issuperset(kinds)
+    supervisor.tick()
+    assert len([event for event in notifier.events if event["id"].startswith("engine:")]) == len(kinds)
+
+
+def test_ai_state_version_tracks_exposure_and_confirmed_protection_but_not_price_noise(environment):
+    supervisor, *_ = environment
+    engine = start_paper(environment)
+    original = engine.snapshot
+    position = {"symbol": "BTCUSDT", "side": "多", "quantity": "1", "strategy": "V005",
+                "stop_price": "90", "target_stop_price": "90", "confirmed_stop_price": "90",
+                "protection_confirmed": True, "mark_price": "100"}
+
+    def with_position():
+        snapshot = original()
+        snapshot["positions"] = [dict(position)]
+        return snapshot
+
+    previous = supervisor.snapshot()["state_version"]
+    engine.snapshot = with_position
+    supervisor.tick()
+    exposure_version = supervisor.snapshot()["state_version"]
+    assert exposure_version > previous
+    position["mark_price"] = "101"
+    supervisor.tick()
+    assert supervisor.snapshot()["state_version"] == exposure_version
+    position["quantity"] = "2"
+    supervisor.tick()
+    size_version = supervisor.snapshot()["state_version"]
+    assert size_version > exposure_version
+    position["confirmed_stop_price"] = "92"
+    supervisor.tick()
+    protection_version = supervisor.snapshot()["state_version"]
+    assert protection_version > size_version
+    engine.pending["order-1"] = object()
+    supervisor.tick()
+    order_version = supervisor.snapshot()["state_version"]
+    assert order_version > protection_version
+    engine.unknown = True
+    supervisor.tick()
+    assert supervisor.snapshot()["state_version"] > order_version
+
+
+@pytest.mark.parametrize("kind", ["PAPER_LIMIT_SUBMITTED", "PAPER_LIMIT_CANCELLED", "PAPER_LIMIT_EXPIRED"])
+def test_paper_limit_lifecycle_events_reach_orders_notification_category(environment, kind):
+    supervisor, *_ = environment
+    engine = start_paper(environment)
+    forwarded = []
+
+    class OrdersNotifier:
+        def enqueue(self, event):
+            forwarded.append(event)
+            return True
+
+        def snapshot(self):
+            return {"enabled": True, "configured": True}
+
+    supervisor._notifier = OrdersNotifier()
+    identity = engine.store.event(kind, {"symbol": "SOLUSDT"}, environment[4][0])
+    supervisor.tick()
+    matched = [event for event in forwarded if event["id"] == f"engine:paper:{identity}"]
+    assert len(matched) == 1, "placed, canceled and expired paper orders must honor the orders notification selection"
+    assert matched[0]["category"] == "orders"
+
+
+def test_engine_event_bursts_page_without_skipping_older_records(environment):
+    supervisor = environment[0]
+    start_paper(environment)
+    recorded = []
+    class Notifier:
+        def enqueue(self,event):
+            recorded.append(event)
+        def snapshot(self):
+            return {}
+    supervisor._notifier = Notifier()
+    for index in range(450):
+        supervisor._engine_store.event("ORDER_STATE",{"index":index})
+    for _ in range(3):
+        supervisor.tick()
+    forwarded = [e for e in recorded if e.get("kind")=="ORDER_STATE"]
+    assert len(forwarded) == 450
+    assert len({e["id"] for e in forwarded}) == 450
+
+
+def test_idle_ui_can_close_without_erasing_persisted_draining(environment):
+    supervisor, store, *_ = environment
+    store.set_state("ui.lifecycle",{"phase":"draining","drain_requested":True})
+    restored = environment[5]()
+    restored.close()
+    assert store.get_state("ui.lifecycle")["drain_requested"] is True

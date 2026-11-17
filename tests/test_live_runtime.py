@@ -696,3 +696,147 @@ def test_reconcile_request_uses_existing_writer_event_and_gap_is_explicit(env):
     assert status["tick_path_complete"] is False
     assert status["heartbeat_ms"] == clock()
     assert status["tick_queue_depth"] == 0
+
+
+def test_external_control_inhibit_survives_engine_resume(env):
+    runtime, _, _, _ = env
+    runtime._control_inhibit = True
+    runtime.resume()
+    assert runtime.halted is True
+    assert runtime._halted is False
+    runtime._control_inhibit = False
+    assert runtime.halted is False
+
+
+def test_unknown_timing_survives_repeat_and_is_visible_to_watchdog(env):
+    runtime, exchange, clock, store = env
+    runtime.submit_signal(signal(clock, "99"))
+    oid = next(iter(runtime.pending))
+    runtime.coordinator._unknown(oid)
+    first_ms = store.get_intent(oid)["unknown_since_ms"]
+    clock.now += 31000
+    runtime.coordinator._unknown(oid)
+    status = runtime.snapshot()
+    order = status["orders"][0]
+    assert order["unknown_since_ms"] == first_ms
+    assert order["created_ms"] is not None and order["updated_ms"] is not None
+    assert status["unknown_age_ms"] == 31000
+    assert status["feed"]["tick_age_ms"] >= 31000
+
+
+def test_native_amendment_uses_classic_tpsl_payload_and_readback_identity(monkeypatch):
+    from bitget_ai_trade.execution import StopConfirmation
+    exchange = BitgetRestExchange(CREDS, sandbox=True)
+    previous = StopConfirmation("stop-1", "SOLUSDT", "buy", D(1), D(95), True)
+    confirmed = StopConfirmation("stop-1", "SOLUSDT", "buy", D(1), D(96), True)
+    results = iter([previous, confirmed])
+    monkeypatch.setattr(exchange, "query_stop", lambda *_: next(results))
+    requests = []
+    monkeypatch.setattr(exchange, "_request", lambda *args: requests.append(args) or {})
+    assert exchange.amend_stop("stop-1", "SOLUSDT", D(96), D(1)) == confirmed
+    assert requests == [("POST", "/api/v2/mix/order/modify-tpsl-order", {
+        "marginCoin": "USDT", "productType": "USDT-FUTURES", "symbol": "SOLUSDT", "orderId": "stop-1",
+        "triggerPrice": "96", "triggerType": "mark_price", "executePrice": "0", "size": "1"})]
+
+
+def test_out_of_order_observed_high_is_retained_without_rewinding_current_mark(env):
+    runtime, exchange, clock, _ = env
+    runtime.submit_signal(signal(clock))
+    entry_ms = clock()
+    clock.now += 1000
+    runtime.on_tick("SOLUSDT", D("101"), clock())
+    runtime.on_tick("SOLUSDT", D("104"), entry_ms+1)
+    assert runtime.positions["SOLUSDT"].best == D(".04")
+    assert runtime.marks["SOLUSDT"] == D("101")
+    assert runtime.tick_times["SOLUSDT"] == clock()
+    assert runtime.snapshot()["feed"]["tick_metrics"]["out_of_order_count"] == 1
+
+
+def bootstrap_contract(symbol="SOLUSDT"):
+    return {"symbol": symbol, "baseCoin": symbol.removesuffix("USDT"), "quoteCoin": "USDT",
+        "symbolType": "perpetual", "isRwa": "NO", "symbolStatus": "normal", "offTime": "-1",
+        "supportMarginCoins": ["USDT"], "priceEndStep": "1", "pricePlace": "2",
+        "sizeMultiplier": ".001", "minTradeNum": ".001", "minTradeUSDT": "5", "maxLever": "10"}
+
+
+def test_recovered_position_exits_while_single_history_worker_is_blocked(env, monkeypatch):
+    import threading
+    from bitget_ai_trade.market import BootstrapResult
+
+    runtime, exchange, clock, _ = env
+    runtime.submit_signal(signal(clock))
+    started, release, exited = threading.Event(), threading.Event(), threading.Event()
+    sockets = []
+
+    class Public:
+        def contracts(self):
+            return [bootstrap_contract(), bootstrap_contract("ETHUSDT")]
+
+    runtime.public = Public()
+    runtime.requested_symbols = ["all"]
+
+    def socket_start():
+        sockets.append("started")
+        runtime._public_current = runtime._private_current = True
+        runtime._streams_started_ms = clock()
+
+    def download(symbol):
+        assert symbol == "SOLUSDT", "recovering exposure must be prioritized before unrelated history"
+        started.set()
+        assert release.wait(5)
+        return [LeverageTier(10, D(1000000))], BootstrapResult(symbol, False, [], 0, "insufficient")
+
+    original_exit = runtime._exit
+
+    def exit_and_signal(*args):
+        original_exit(*args)
+        exited.set()
+
+    monkeypatch.setattr(runtime, "_socket_start", socket_start)
+    monkeypatch.setattr(runtime, "_download_history", download)
+    monkeypatch.setattr(runtime, "_exit", exit_and_signal)
+    writer = threading.Thread(target=runtime._run, daemon=True)
+    runtime.thread = writer
+    writer.start()
+    try:
+        assert started.wait(3)
+        assert runtime._rest_reconciled and sockets == ["started"]
+        assert runtime.halted and not runtime._bootstrap_complete
+        assert runtime.snapshot()["feed"]["history_worker_count"] == 1
+        clock.now += 1
+        exchange.venue.set_price("SOLUSDT", D(95))
+        runtime._public_message({"arg": {"channel": "ticker", "instId": "SOLUSDT"},
+            "data": [{"ts": str(clock()), "lastPr": "95", "markPrice": "95"}]})
+        assert exited.wait(3), "the trading writer must manage exits while public history I/O is blocked"
+        assert "SOLUSDT" not in runtime.positions and not release.is_set()
+        assert sockets == ["started"]
+    finally:
+        runtime._stop.set()
+        release.set()
+        writer.join(3)
+    assert not writer.is_alive() and runtime._bootstrap_pool is None
+
+
+def test_unowned_recovery_fails_before_launching_history_or_touching_native(env, monkeypatch):
+    runtime, exchange, _, _ = env
+    runtime.public = type("Public", (), {"contracts": lambda self: [bootstrap_contract()]})()
+    sockets = []
+    monkeypatch.setattr(runtime, "_socket_start", lambda: sockets.append("started"))
+    monkeypatch.setattr(exchange, "positions", lambda: [{"symbol": "SOLUSDT", "total": "1",
+        "holdSide": "long", "posMode": "one_way_mode", "marginMode": "crossed"}])
+    unchanged = dict(exchange.venue.stops)
+    with pytest.raises(ExecutionBlocked, match="unowned"):
+        runtime.bootstrap_market()
+    assert sockets == ["started"]
+    assert runtime._bootstrap_pool is None and not runtime._bootstrap_complete
+    assert exchange.venue.stops == unchanged
+    assert runtime.halted
+
+
+def test_incomplete_symbol_cannot_add_after_other_symbols_bootstrapped(env):
+    runtime, exchange, clock, _ = env
+    runtime.submit_signal(signal(clock))
+    runtime.ready_symbols.discard("SOLUSDT")
+    tick(runtime, exchange, clock, "106")
+    assert len(runtime.positions["SOLUSDT"].layers) == 1
+    assert runtime.positions["SOLUSDT"].add_attempted

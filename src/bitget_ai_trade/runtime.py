@@ -59,6 +59,14 @@ def parse_sizing(data: dict) -> Sizing:
 class Runtime:
     mode = "paper"
 
+    @property
+    def halted(self) -> bool:
+        return bool(getattr(self, "_halted", False) or getattr(self, "_control_inhibit", False))
+
+    @halted.setter
+    def halted(self, value: bool) -> None:
+        self._halted = bool(value)
+
     def __init__(self, store: SQLiteStore, *, strategy: str = "V005", initial_wallet: Decimal = _INITIAL_WALLET,
                  symbols: list[str] | None = None, public: BitgetPublic | None = None,
                  clock_ms=None, replay: bool = False, fixed_margin: Decimal | None = None) -> None:
@@ -213,7 +221,8 @@ class Runtime:
 
     def submit_signal(self, signal: Signal) -> bool:
         symbol = signal.symbol
-        if self.halted or symbol in self.positions or symbol in self.pending or symbol not in self.instruments:
+        if (self.halted or symbol in self.positions or symbol in self.pending or symbol not in self.instruments
+            or (not self.replay and symbol not in self.ready_symbols)):
             return False
         if signal.signal_time_ms < self.cooldown.get(f"{symbol}:{signal.side}", 0):
             return False
@@ -236,7 +245,7 @@ class Runtime:
         return True
 
     def _allow_add(self, branch: Position, price: Decimal, candle: Candle) -> bool:
-        if self.halted:
+        if self.halted or (not self.replay and branch.symbol not in self.ready_symbols):
             return False
         # Existing accepted branch additions pay their fees/slippage before the next layer.
         existing = self.positions[branch.symbol]
@@ -610,8 +619,9 @@ class Runtime:
             precision = has_contracts and all(min(i.price_step, i.quantity_step, i.min_quantity, i.min_notional) > 0
                                                for i in self.instruments.values())
             check("precision", "passed" if precision else "pending", "官方价格/数量/最低名义额精度", now if has_contracts else None)
-            tier_ok = has_contracts and all(self.tiers.get(symbol) for symbol in self.instruments)
-            check("tiers", "passed" if tier_ok else "pending", "逐合约杠杆档位完整" if tier_ok else "等待完整官方杠杆档位", now if self.tiers else None)
+            tier_ok = bool(self.ready_symbols) and all(symbol in self.instruments and self.tiers.get(symbol)
+                for symbol in self.ready_symbols)
+            check("tiers", "passed" if tier_ok else "pending", "已启用合约杠杆档位完整；未就绪合约单独隔离" if tier_ok else "等待已就绪合约的完整官方杠杆档位", now if self.tiers else None)
             check("rwa_filter", "passed" if has_contracts else "pending", "已通过官方加密永续/RWA分类排除" if has_contracts else "等待官方资产分类", now if has_contracts else None)
             mature = [symbol for symbol, state in self.indicators.items() if state.completed_hours >= 2327]
             history_ok = bool(self.ready_symbols) and self.ready_symbols.issubset(mature)
