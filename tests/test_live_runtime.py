@@ -54,7 +54,7 @@ class MockVenue:
         return 0
 
     def accounts(self):
-        return [{"marginCoin": "USDT", "accountEquity": "10000", "available": "10000"}]
+        return [{"marginCoin": "USDT", "accountEquity": "10000", "unrealizedPL": "0", "available": "10000"}]
 
     def account(self, symbol):
         return {"posMode": "one_way_mode", "marginMode": self.account_mode,
@@ -840,3 +840,11 @@ def test_incomplete_symbol_cannot_add_after_other_symbols_bootstrapped(env):
     tick(runtime, exchange, clock, "106")
     assert len(runtime.positions["SOLUSDT"].layers) == 1
     assert runtime.positions["SOLUSDT"].add_attempted
+
+
+@pytest.mark.parametrize("pnl", ["2000", "-2000"])
+def test_first_entry_margin_excludes_unrealized_pnl(env, pnl):
+    runtime, _, clock, _ = env
+    runtime.account.update(accountEquity=str(D(10000) + D(pnl)), unrealizedPL=pnl, available="7000")
+    assert runtime.submit_signal(signal(clock))
+    assert runtime.positions["SOLUSDT"].layers[0].margin == D(100)

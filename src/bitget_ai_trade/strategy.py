@@ -294,7 +294,8 @@ def choose_leverage(planned_margin: Decimal, tiers: Iterable[LeverageTier], symb
 
 
 def size_entry(signal: Signal, equity: Decimal, used_margin: Decimal, tiers: Iterable[LeverageTier], volume_cap_ratio: Decimal = ZERO,
-               leverage_cap: int | None = None, *, fixed_margin: Decimal | None = None) -> Sizing | None:
+               leverage_cap: int | None = None, *, fixed_margin: Decimal | None = None,
+               wallet_balance: Decimal | None = None) -> Sizing | None:
     """Size the shared strategy; fixed_margin is solely for historical audit.
 
     The actual marked equity always constrains available margin, including
@@ -305,7 +306,8 @@ def size_entry(signal: Signal, equity: Decimal, used_margin: Decimal, tiers: Ite
         raise ValueError("only V004 精选 (0) and V005 (0.05) are defined")
     if not equity.is_finite() or equity <= 0 or signal.price <= 0 or signal.symbol in EXCLUDED_SYMBOLS:
         return None
-    planned = equity * D("0.01") if fixed_margin is None else decimal(fixed_margin)
+    capital = equity if wallet_balance is None else decimal(wallet_balance)
+    planned = capital * D("0.01") if fixed_margin is None else decimal(fixed_margin)
     if not planned.is_finite() or planned <= 0:
         return None
     leverage = choose_leverage(planned, tiers, signal.symbol, leverage_cap)

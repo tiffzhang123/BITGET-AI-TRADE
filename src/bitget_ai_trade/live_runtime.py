@@ -13,7 +13,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from collections.abc import Callable
 from dataclasses import asdict, replace
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 
 from .exchange import BitgetRestExchange, Credentials, sign_request
 from .execution import (
@@ -397,6 +397,13 @@ class LiveRuntime:
     def equity(self) -> Decimal:
         return D(str(self.account.get("accountEquity", "0")))
 
+    def wallet_balance(self) -> Decimal | None:
+        try:
+            wallet = self.equity() - D(str(self.account["unrealizedPL"]))
+        except (KeyError, InvalidOperation):
+            return None
+        return wallet if wallet.is_finite() else None
+
     def used_margin(self) -> Decimal:
         # Venue available balance includes both order reservations and margin.
         available = D(str(self.account.get("available", "0")))
@@ -562,8 +569,11 @@ class LiveRuntime:
             if signal.signal_time_ms < self.cooldown.get(f"{signal.symbol}:{signal.side}", 0):
                 return False
             instrument = self.instruments[signal.symbol]
+            wallet = self.wallet_balance()
+            if wallet is None:
+                return False
             sizing = size_entry(signal, self.equity(), self.used_margin(), self.tiers[signal.symbol],
-                                STRATEGIES[self.strategy], instrument.max_leverage)
+                                STRATEGIES[self.strategy], instrument.max_leverage, wallet_balance=wallet)
             if not sizing:
                 return False
             price = instrument.round_price(signal.price)
@@ -1492,7 +1502,7 @@ class LiveRuntime:
                 "unknown_age_ms": max(unresolved_ages) if unresolved_ages else None,
                 "live_ready": not readiness.blockers(), "readiness": asdict(readiness),
                 "halted": self.halted or bool(self.store.get_state("execution_halt")),
-                "account": {"wallet": self.account.get("usdtEquity", self.account.get("accountEquity", "0")),
+                "account": {"wallet": self.wallet_balance(),
                     "equity": self.equity(), "used_margin": self.used_margin(),
                     "free_margin": self.account.get("available", "0")}, "positions": positions,
                 "orders": orders, "alerts": self.alerts[-20:],
